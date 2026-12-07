@@ -61,10 +61,14 @@ WEBAI_TIMEOUT = int(os.getenv("WEBAI_TIMEOUT", "60"))
 
 
 def is_webai_model(model: Optional[str]) -> bool:
-    """Check if a model name is a web-based AI service model."""
+    """Check if a model name is a web-based AI service model.
+
+    Match the explicit WebAI list only. Gemini Developer API ids also start
+    with ``gemini-`` and must not be sent through the cookie client.
+    """
     if not model:
         return False
-    return str(model).startswith(_WEBAI_MODEL_PREFIX)
+    return str(model) in _WEBAI_MODELS
 
 
 def get_webai_models() -> List[str]:

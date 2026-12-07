@@ -26,6 +26,13 @@ SUPPORTED_GLM_MODELS: List[str] = [
     "glm-4.5-air",
 ]
 
+# Gemini Developer API ids for the chat picker. Not the default, and not the
+# cookie-based WebAI models (those stay an explicit list in webai_wrapper).
+SUPPORTED_GEMINI_MODELS: List[str] = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+]
+
 # Stock Qwen3.8 27B (vision+tools+thinking+MTP). Bench-only; remapped below.
 OLLAMA_QWEN38_STOCK = "qwen3.8:27b-mtp-q4_K_M"
 

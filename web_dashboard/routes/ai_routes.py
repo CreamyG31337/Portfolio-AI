@@ -723,6 +723,20 @@ def _get_formatted_ai_models():
                 formatted_models.append({"id": model, "name": display_name, "type": "glm"})
                 continue
 
+            try:
+                from gemini_config import GEMINI_DISPLAY_NAMES, get_gemini_api_key, is_gemini_api_model
+                if is_gemini_api_model(model):
+                    if not get_gemini_api_key():
+                        continue
+                    formatted_models.append({
+                        "id": model,
+                        "name": GEMINI_DISPLAY_NAMES.get(model, model),
+                        "type": "gemini",
+                    })
+                    continue
+            except ImportError:
+                pass
+
             # Check for web-based AI models
             try:
                 from webai_wrapper import is_webai_model

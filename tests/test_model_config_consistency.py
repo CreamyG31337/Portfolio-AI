@@ -48,7 +48,7 @@ def _is_ollama_style(name: str) -> bool:
     Excludes:
     - empty / falsy
     - GLM family (``glm-*``) — routed via Z.AI
-    - Gemini (``gemini-*``) — webai
+    - Gemini (``gemini-*``) — webai or the Gemini Developer API
     - Pure model families without a colon (rare; treated as non-Ollama)
     """
     if not name:

@@ -1402,6 +1402,23 @@ class OllamaClient:
             )
             return
 
+        try:
+            from gemini_config import is_gemini_api_model
+
+            if model and is_gemini_api_model(str(model)):
+                yield from self._query_gemini(
+                    prompt=prompt,
+                    context=context,
+                    model=str(model),
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    json_mode=json_mode,
+                )
+                return
+        except ImportError:
+            pass
+
         # Route web-based AI models to WebAI transport (independent of Ollama availability).
         try:
             from webai_wrapper import is_webai_model
@@ -1624,6 +1641,42 @@ class OllamaClient:
         except Exception as e:
             logger.error("WebAI query failed: %s", e, exc_info=True)
             yield f"WebAI error: {str(e)}"
+
+    def _query_gemini(
+        self,
+        *,
+        prompt: str,
+        context: str,
+        model: str,
+        temperature: Optional[float],
+        max_tokens: Optional[int],
+        system_prompt: Optional[str],
+        json_mode: bool,
+    ) -> Generator[str, None, None]:
+        """Route a one-shot prompt to the Gemini Developer API."""
+        from gemini_transport import iter_chat_text
+
+        full_prompt = prompt
+        if context:
+            full_prompt = f"{context}\n\nUser question: {prompt}"
+        messages: List[Dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        elif json_mode:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Return ONLY a valid raw JSON object. No markdown code fences.",
+                }
+            )
+        messages.append({"role": "user", "content": full_prompt})
+        yield from iter_chat_text(
+            messages,
+            model,
+            max_tokens=max_tokens,
+            temperature=0.2 if temperature is None else float(temperature),
+            json_mode=json_mode,
+        )
 
     def _query_glm(
         self,
@@ -2383,6 +2436,22 @@ Return ONLY a raw JSON object with no markdown formatting or code blocks:
         Yields:
             Response chunks as strings
         """
+        try:
+            from gemini_config import is_gemini_api_model
+
+            if model and is_gemini_api_model(str(model)):
+                from gemini_transport import iter_chat_text
+
+                yield from iter_chat_text(
+                    messages,
+                    str(model),
+                    max_tokens=max_tokens,
+                    temperature=0.2 if temperature is None else float(temperature),
+                )
+                return
+        except ImportError:
+            pass
+
         if not self.enabled:
             yield "AI assistant is currently disabled."
             return
@@ -3333,5 +3402,16 @@ def list_available_models(include_hidden: bool = False) -> List[str]:
                     models.append(m)
     except Exception as e:
         logger.warning("Could not append GLM models to available list: %s", e)
+
+    try:
+        from gemini_config import get_gemini_api_key
+        from model_registry import SUPPORTED_GEMINI_MODELS
+
+        if get_gemini_api_key():
+            for m in SUPPORTED_GEMINI_MODELS:
+                if m not in models:
+                    models.append(m)
+    except Exception as e:
+        logger.warning("Could not append Gemini models to available list: %s", e)
 
     return models

@@ -82,6 +82,15 @@ class ChatHandler:
         except ImportError:
             pass
 
+        # Gemini Developer API. Checked after WebAI so the cookie models
+        # (an explicit list, also named gemini-*) keep their own backend.
+        try:
+            from gemini_config import is_gemini_api_model
+            if is_gemini_api_model(self.model):
+                return 'gemini'
+        except ImportError:
+            pass
+
         # Check for GLM models
         if self.model.startswith('glm-'):
             return 'glm'
@@ -319,6 +328,13 @@ class ChatHandler:
                 conversation_history,
                 query,
                 enable_tools=use_tools,
+            )
+        elif self.backend == 'gemini':
+            return self._handle_gemini_stream(
+                full_prompt,
+                system_prompt,
+                conversation_history,
+                query,
             )
         else:  # ollama
             return self._handle_ollama_stream(
@@ -635,6 +651,53 @@ class ChatHandler:
         except Exception as e:
             logger.error(f"GLM error: {e}", exc_info=True)
             return jsonify({"error": str(e)}), 500
+
+    def _handle_gemini_stream(
+        self,
+        full_prompt: str,
+        system_prompt: str,
+        conversation_history: list[dict[str, str]] | None = None,
+        current_query: str = "",
+    ) -> Response:
+        """Stream a Gemini Developer API reply. Does not require Ollama."""
+        messages = self.build_llm_messages(
+            system_prompt,
+            full_prompt,
+            conversation_history,
+            current_query,
+        )
+
+        def generate():
+            try:
+                from gemini_transport import iter_chat_text
+
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "status": "thinking",
+                            "phase": "waiting_on_gemini",
+                            "model": self.model,
+                            "done": False,
+                        }
+                    )
+                    + "\n\n"
+                )
+                for chunk in iter_chat_text(messages, self.model):
+                    yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
+                yield f"data: {json.dumps({'chunk': '', 'done': True})}\n\n"
+            except Exception as e:
+                logger.error("Gemini streaming error: %s", e)
+                yield f"data: {json.dumps({'error': str(e), 'done': True})}\n\n"
+
+        return Response(
+            stream_with_context(generate()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     def _handle_ollama_stream(
         self,
