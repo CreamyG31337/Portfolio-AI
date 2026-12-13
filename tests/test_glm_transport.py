@@ -31,6 +31,7 @@ def test_get_glm_models_refresh_false_skips_live_fetch(monkeypatch: pytest.Monke
         lambda: (_ for _ in ()).throw(AssertionError("live fetch should not run")),
     )
     models = glm_config.get_glm_models(refresh=False)
+    assert "glm-5.4" in models
     assert "glm-5.3" in models
     assert "glm-5.2" in models
 

@@ -179,9 +179,9 @@ def _default_model() -> str:
     try:
         from model_registry import PRIMARY_MODEL_DEFAULT
 
-        return (PRIMARY_MODEL_DEFAULT or "glm-5.3").strip()
+        return (PRIMARY_MODEL_DEFAULT or "glm-5.4").strip()
     except Exception:
-        return "glm-5.3"
+        return "glm-5.4"
 
 
 def call_glm(title: str, content: str, *, model: str) -> str:

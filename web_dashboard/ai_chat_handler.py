@@ -57,9 +57,9 @@ class ChatHandler:
         if not model:
             try:
                 from user_preferences import get_user_ai_model
-                model = get_user_ai_model() or 'glm-5.3'
+                model = get_user_ai_model() or 'glm-5.4'
             except Exception:
-                model = 'glm-5.3'
+                model = 'glm-5.4'
         self.model = model
         self.fund = fund
         self.backend = self._detect_backend()
@@ -441,7 +441,7 @@ class ChatHandler:
             # Multi-step investigations (e.g. price_history -> several search_web)
             # need more than a couple of rounds; the wall clock bounds the worst case.
             # Deep research: think -> search -> read -> re-search loops need room.
-            # glm-5.3 reasons on every round, so each round is ~5-20s.
+            # glm-5.4 reasons on every round, so each round is ~5-20s.
             max_tool_rounds = 12
             tool_wall_seconds = 360.0
             # When the tool budget is exhausted mid-investigation, GLM tends to spill

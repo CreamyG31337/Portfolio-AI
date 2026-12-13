@@ -298,7 +298,7 @@ function formatModelLabel(modelId: string): string {
 }
 
 function preferredModelId(): string {
-    return (selectedModel || tickerDetailsConfig.defaultModel || 'glm-5.3').trim();
+    return (selectedModel || tickerDetailsConfig.defaultModel || 'glm-5.4').trim();
 }
 
 

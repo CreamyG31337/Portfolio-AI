@@ -25,7 +25,7 @@ from model_registry import (  # noqa: E402
     "stored,available,expected",
     [
         ("glm-4.7", None, PRIMARY_MODEL_DEFAULT),
-        ("glm-4.6", ["glm-5.3", "glm-5.2", "glm-5.1"], PRIMARY_MODEL_DEFAULT),
+        ("glm-4.6", ["glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1"], PRIMARY_MODEL_DEFAULT),
         ("glm-4.7", ["granite4.1:8b"], "granite4.1:8b"),
         ("glm-5.2", ["glm-5.2", "glm-5.1"], "glm-5.2"),
         (None, ["granite4.1:8b"], "granite4.1:8b"),
@@ -73,7 +73,7 @@ def test_get_user_ai_model_migrates_deprecated_preference() -> None:
         return_value=True,
     ) as mock_set, patch(
         "ollama_client.list_available_models",
-        return_value=["glm-5.3", "glm-5.2", "glm-5.1", "granite4.1:8b"],
+        return_value=["glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1", "granite4.1:8b"],
     ):
         result = user_preferences.get_user_ai_model()
 

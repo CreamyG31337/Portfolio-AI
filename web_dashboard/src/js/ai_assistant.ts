@@ -157,7 +157,7 @@ class AIAssistant {
         this.config = config;
         this.messages = [];
         this.contextItems = [];
-        this.selectedModel = config.defaultModel || 'glm-5.3';
+        this.selectedModel = config.defaultModel || 'glm-5.4';
         this.selectedFund = config.availableFunds?.[0] || null;
         this.conversationHistory = [];
         this.includeSearch = true;

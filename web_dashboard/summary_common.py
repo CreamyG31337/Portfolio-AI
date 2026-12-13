@@ -136,9 +136,9 @@ def resolve_youtube_transcript_summary_model(
     try:
         from model_registry import PRIMARY_MODEL_DEFAULT
 
-        glm_default = (PRIMARY_MODEL_DEFAULT or "glm-5.3").strip()
+        glm_default = (PRIMARY_MODEL_DEFAULT or "glm-5.4").strip()
     except Exception:
-        glm_default = "glm-5.3"
+        glm_default = "glm-5.4"
 
     raw = None
     try:
