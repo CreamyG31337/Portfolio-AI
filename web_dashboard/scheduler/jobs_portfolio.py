@@ -71,6 +71,78 @@ _update_prices_lock_acquired_at: float | None = None
 _UPDATE_PRICES_LOCK_STALE_SECONDS = 45 * 60  # hung run recovery threshold
 
 
+_SECURITIES_IN_CHUNK = 200
+
+
+def _ensure_securities_exist(client, ticker_currency: dict, known_securities: set) -> None:
+    """Make sure every ticker in ``ticker_currency`` has a ``securities`` row (FK for
+    ``portfolio_positions``) with one batched SELECT instead of one per ticker.
+
+    Only tickers missing from ``securities`` go through
+    ``client.ensure_ticker_in_securities`` (which may call yfinance). Tickers found or
+    created are added to ``known_securities`` so later funds in the same run skip them.
+    """
+    pending = [t for t in ticker_currency if t not in known_securities]
+    if not pending:
+        return
+
+    existing = set()
+    try:
+        for i in range(0, len(pending), _SECURITIES_IN_CHUNK):
+            chunk = pending[i:i + _SECURITIES_IN_CHUNK]
+            result = client.supabase.table("securities").select("ticker").in_("ticker", chunk).execute()
+            existing.update(row["ticker"] for row in (result.data or []) if row.get("ticker"))
+    except Exception as e:
+        # Fall back to the per-ticker path for everything pending.
+        logger.warning(f"  Batch securities check failed, checking tickers one by one: {e}")
+        existing = set()
+
+    known_securities.update(t for t in pending if t in existing)
+    for ticker in pending:
+        if ticker in existing:
+            continue
+        try:
+            if client.ensure_ticker_in_securities(ticker, ticker_currency[ticker]):
+                known_securities.add(ticker)
+        except Exception as e:
+            logger.warning(f"  Could not ensure ticker {ticker} in securities: {e}")
+
+
+def _ticker_currency_map(positions: list) -> dict:
+    """First seen currency per ticker, defaulting to USD (matches the old per-ticker loop)."""
+    mapping = {}
+    for pos in positions:
+        mapping.setdefault(pos['ticker'], pos.get('currency', 'USD'))
+    return mapping
+
+
+def _fetch_prices_with_run_cache(tickers, fetch_fn, run_cache: dict, cache_key, max_workers: int) -> list:
+    """Fetch prices for ``tickers`` in parallel, reusing results already in ``run_cache``.
+
+    ``fetch_fn(ticker)`` returns ``(ticker, price, error_type)``. Successful results are
+    stored under ``cache_key(ticker)`` so a ticker held by several funds is fetched once
+    per run. ``run_cache`` is only touched from the calling thread, so no lock is needed.
+    """
+    results = []
+    to_fetch = []
+    for ticker in tickers:
+        hit = run_cache.get(cache_key(ticker))
+        if hit is not None:
+            results.append((ticker, hit[1], hit[2]))
+        else:
+            to_fetch.append(ticker)
+
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(to_fetch)))) as executor:
+            futures = [executor.submit(fetch_fn, ticker) for ticker in to_fetch]
+            for future in as_completed(futures):
+                result = future.result()
+                if result[1] is not None:
+                    run_cache[cache_key(result[0])] = result
+                results.append(result)
+    return results
+
+
 def _try_acquire_update_prices_lock() -> bool:
     """Acquire portfolio update lock; reset if a prior holder appears hung."""
     global _update_prices_lock_acquired_at
@@ -584,15 +656,45 @@ def update_portfolio_prices_job(
                 logger.debug(traceback.format_exc())
                 # Continue with regular update anyway
         
+            from supabase_pagination import fetch_all_rows
+
+            def _fetch_fund_trades(fund_name: str) -> list:
+                return fetch_all_rows(
+                    client,
+                    "trade_log",
+                    select="*",
+                    filters=[("fund", "eq", fund_name)],
+                    order="date",
+                    order_secondary="id",
+                )
+
+            # trade_log per fund, loaded once and shared with split_guard.
+            trades_by_fund = {}
+            # Run-scoped caches shared across funds.
+            known_securities = set()
+            run_price_cache = {}
+
             # Apply any confirmed stock split before shares are rebuilt from
             # trade_log, so this run already uses post-split share counts.
             try:
                 from split_guard import run_split_guard
 
-                split_plans = run_split_guard(client, [f[0] for f in funds])
-                if any(p.status == "apply" for p in split_plans):
+                for fund_name, _ in funds:
+                    try:
+                        trades_by_fund[fund_name] = _fetch_fund_trades(fund_name)
+                    except Exception as trades_error:
+                        logger.warning(f"Could not pre-fetch trade_log for {fund_name}: {trades_error}")
+
+                split_plans = run_split_guard(client, [f[0] for f in funds], trades_by_fund=trades_by_fund)
+                applied_funds = {p.fund for p in split_plans if p.status == "apply"}
+                if applied_funds:
                     invalidate_dashboard_cache = True
+                    # Splits rewrote trade_log for these funds; reload so shares are post-split.
+                    for fund_name in applied_funds:
+                        trades_by_fund.pop(fund_name, None)
             except Exception as split_error:
+                # A split may have been applied before the failure: don't trust the prefetch.
+                trades_by_fund.clear()
                 logger.warning(f"split_guard failed (continuing with price update): {split_error}", exc_info=True)
 
             # Mark job as started (for completion tracking)
@@ -609,17 +711,10 @@ def update_portfolio_prices_job(
                     # Rebuild current positions from trade log (source of truth)
                     # This ensures we have accurate positions even if database is stale
                     
-                    # Get all trades for this fund
-                    from supabase_pagination import fetch_all_rows
-
-                    trades_data = fetch_all_rows(
-                        client,
-                        "trade_log",
-                        select="*",
-                        filters=[("fund", "eq", fund_name)],
-                        order="date",
-                        order_secondary="id",
-                    )
+                    # Get all trades for this fund (pre-fetched unless a split was applied)
+                    trades_data = trades_by_fund.pop(fund_name, None)
+                    if trades_data is None:
+                        trades_data = _fetch_fund_trades(fund_name)
 
                     if not trades_data:
                         logger.info(f"  No trades found for {fund_name}")
@@ -819,32 +914,34 @@ def update_portfolio_prices_job(
                         logger.info(f"  Fetching fresh prices for {len(tickers_to_fetch)} open-market tickers (max_workers={max_workers})...")
                         price_fetch_start = time.time()
                         
-                        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            # Submit tasks only for open-market tickers
-                            future_to_ticker = {executor.submit(fetch_ticker_price, ticker): ticker for ticker in tickers_to_fetch}
-                            
-                            # Process completed tasks
-                            for future in as_completed(future_to_ticker):
-                                ticker, price, error_type = future.result()
-                                
-                                if price is not None:
-                                    current_prices[ticker] = price
-                                    if error_type == 'cached':
-                                        logger.debug(f"    {ticker}: ${price} (cached fallback)")
-                                    else:
-                                        logger.debug(f"    {ticker}: ${price}")
+                        # Shared across funds: a ticker held by several funds is fetched once.
+                        # Currency is part of the key because it steers the fetcher's
+                        # Canadian-listing fallback.
+                        def _price_cache_key(ticker, _holdings=current_holdings, _date=target_date):
+                            return (ticker.upper(), _holdings[ticker].get('currency'), _date)
+
+                        fetch_results = _fetch_prices_with_run_cache(
+                            tickers_to_fetch, fetch_ticker_price, run_price_cache, _price_cache_key, max_workers
+                        )
+                        for ticker, price, error_type in fetch_results:
+                            if price is not None:
+                                current_prices[ticker] = price
+                                if error_type == 'cached':
+                                    logger.debug(f"    {ticker}: ${price} (cached fallback)")
                                 else:
-                                    if error_type == 'rate_limit':
-                                        rate_limit_errors += 1
-                                        if rate_limit_errors == 1:
-                                            logger.warning(f"  ⚠️  Rate limiting detected for {ticker}")
-                                        failed_tickers.append(ticker)
-                                    elif error_type == 'no_data':
-                                        logger.warning(f"    {ticker}: Could not fetch price (no data)")
-                                        failed_tickers.append(ticker)
-                                    else:
-                                        logger.warning(f"    {ticker}: Error fetching price")
-                                        failed_tickers.append(ticker)
+                                    logger.debug(f"    {ticker}: ${price}")
+                            else:
+                                if error_type == 'rate_limit':
+                                    rate_limit_errors += 1
+                                    if rate_limit_errors == 1:
+                                        logger.warning(f"  ⚠️  Rate limiting detected for {ticker}")
+                                    failed_tickers.append(ticker)
+                                elif error_type == 'no_data':
+                                    logger.warning(f"    {ticker}: Could not fetch price (no data)")
+                                    failed_tickers.append(ticker)
+                                else:
+                                    logger.warning(f"    {ticker}: Error fetching price")
+                                    failed_tickers.append(ticker)
                         
                         price_fetch_time = time.time() - price_fetch_start
                         fetched_count = len([t for t in tickers_to_fetch if t in current_prices])
@@ -1021,19 +1118,11 @@ def update_portfolio_prices_job(
                     if updated_positions:
                         try:
                             # Ensure all tickers exist in securities table before inserting (required for FK constraint)
+                            # One batched SELECT; only missing tickers hit the per-ticker path.
                             try:
-                                from supabase_client import SupabaseClient as SupabaseClientType
-                                supabase_client = SupabaseClientType(use_service_role=True)
-                                
-                                unique_tickers = set(pos['ticker'] for pos in updated_positions)
-                                for ticker in unique_tickers:
-                                    # Get currency for this ticker from positions
-                                    ticker_positions = [p for p in updated_positions if p['ticker'] == ticker]
-                                    currency = ticker_positions[0].get('currency', 'USD') if ticker_positions else 'USD'
-                                    try:
-                                        supabase_client.ensure_ticker_in_securities(ticker, currency)
-                                    except Exception as e:
-                                        logger.warning(f"  Could not ensure ticker {ticker} in securities: {e}")
+                                _ensure_securities_exist(
+                                    client, _ticker_currency_map(updated_positions), known_securities
+                                )
                             except Exception as ensure_error:
                                 logger.warning(f"  Failed to ensure tickers exist: {ensure_error}")
                                 # Continue anyway - the insert will fail with FK error if ticker doesn't exist
@@ -1233,7 +1322,8 @@ def backfill_portfolio_prices_range(
             from collections import defaultdict
             days_funds_complete = defaultdict(set)  # {date: {fund1, fund2, ...}}
             all_production_funds = set(f[0] for f in funds)  # All funds we're processing
-        
+            known_securities = set()  # Tickers confirmed in securities, shared across funds
+
             for fund_idx, (fund_name, base_currency) in enumerate(funds, 1):
                 try:
                     fund_start_time = time.time()  # Track timing per fund
@@ -1834,19 +1924,9 @@ def backfill_portfolio_prices_range(
                     
                     # Ensure all tickers exist in securities table before inserting (required for FK constraint)
                     try:
-                        from supabase_client import SupabaseClient as SupabaseClientType
-                        supabase_client = SupabaseClientType(use_service_role=True)
-                        
-                        unique_tickers = set(pos['ticker'] for pos in validated_positions)
-                        logger.info(f"  Ensuring {len(unique_tickers)} unique tickers exist in securities table...")
-                        for ticker in unique_tickers:
-                            # Get currency for this ticker from positions
-                            ticker_positions = [p for p in validated_positions if p['ticker'] == ticker]
-                            currency = ticker_positions[0].get('currency', 'USD') if ticker_positions else 'USD'
-                            try:
-                                supabase_client.ensure_ticker_in_securities(ticker, currency)
-                            except Exception as e:
-                                logger.warning(f"  Could not ensure ticker {ticker} in securities: {e}")
+                        ticker_currency = _ticker_currency_map(validated_positions)
+                        logger.info(f"  Ensuring {len(ticker_currency)} unique tickers exist in securities table...")
+                        _ensure_securities_exist(client, ticker_currency, known_securities)
                     except Exception as ensure_error:
                         logger.warning(f"  Failed to ensure tickers exist: {ensure_error}")
                         # Continue anyway - the insert will fail with FK error if ticker doesn't exist

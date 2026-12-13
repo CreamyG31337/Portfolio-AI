@@ -210,15 +210,7 @@ def mark_job_completed(
         # Use empty string instead of None for fund_name (PostgreSQL NULL uniqueness issue)
         effective_fund_name = fund_name if fund_name is not None else ''
         
-        # First check if there's an existing entry
-        result = client.supabase.table("job_executions")\
-            .select("id")\
-            .eq("job_name", job_name)\
-            .eq("target_date", target_date.isoformat())\
-            .eq("fund_name", effective_fund_name)\
-            .execute()
-        
-        # Update existing or insert new
+        # Upsert on the unique key: updates an existing row or inserts a new one
         data = {
             'job_name': job_name,
             'target_date': target_date.isoformat(),

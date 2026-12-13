@@ -126,6 +126,57 @@ def _update_heartbeat():
             )
 
 
+# Heartbeat runs on its own daemon thread, not as an APScheduler job: a job
+# would round-trip to the Postgres jobstore every interval and could be starved
+# (and falsely declared dead) when all executor workers are busy.
+_heartbeat_thread: threading.Thread | None = None
+_heartbeat_stop_event = threading.Event()
+_heartbeat_thread_lock = threading.Lock()
+
+
+def _heartbeat_loop(stop_event: threading.Event) -> None:
+    """Write the heartbeat file every _HEARTBEAT_INTERVAL until stop_event is set.
+
+    Skips writes while the in-process scheduler is not running (e.g. mid
+    restart) but keeps looping, so a restarted scheduler resumes beating.
+    """
+    _update_heartbeat()
+    while not stop_event.wait(_HEARTBEAT_INTERVAL):
+        sched = _scheduler
+        if sched is not None and sched.running:
+            _update_heartbeat()
+
+
+def _start_heartbeat_thread() -> None:
+    """Start the heartbeat daemon thread (idempotent)."""
+    global _heartbeat_thread, _heartbeat_stop_event
+    with _heartbeat_thread_lock:
+        if (_heartbeat_thread is not None and _heartbeat_thread.is_alive()
+                and not _heartbeat_stop_event.is_set()):
+            return
+        # Fresh event per thread so a previous thread still winding down
+        # (join timed out) keeps its own set event and exits.
+        _heartbeat_stop_event = threading.Event()
+        _heartbeat_thread = threading.Thread(
+            target=_heartbeat_loop,
+            args=(_heartbeat_stop_event,),
+            name='scheduler-heartbeat',
+            daemon=True,
+        )
+        _heartbeat_thread.start()
+
+
+def _stop_heartbeat_thread(timeout: float = 2.0) -> None:
+    """Signal the heartbeat thread to stop and join it briefly."""
+    global _heartbeat_thread
+    with _heartbeat_thread_lock:
+        _heartbeat_stop_event.set()
+        thread = _heartbeat_thread
+        _heartbeat_thread = None
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+
+
 def _check_heartbeat() -> bool:
     """Check if scheduler is alive based on heartbeat file.
     
@@ -295,27 +346,59 @@ def get_scheduler(create=True) -> Optional[BackgroundScheduler]:
     return _scheduler
 
 
+# In-memory cache of job_id -> "Job Name (job_id)" so the event listener does
+# not run a SELECT + unpickle against apscheduler_jobs on every event.
+_job_name_cache: dict[str, str] = {}
+_job_name_cache_lock = threading.Lock()
+
+
+def _cache_job_names(jobs) -> None:
+    """Seed the job-name cache from already-loaded Job objects (no DB access)."""
+    with _job_name_cache_lock:
+        for job in jobs or []:
+            job_id = getattr(job, 'id', None)
+            name = getattr(job, 'name', None)
+            if job_id and name:
+                _job_name_cache[job_id] = f"{name} ({job_id})"
+
+
+def _evict_job_name(job_id: str | None) -> None:
+    if job_id:
+        with _job_name_cache_lock:
+            _job_name_cache.pop(job_id, None)
+
+
 def _get_job_name_for_logging(job_id: Optional[str]) -> str:
     """Get job name for logging purposes.
-    
+
+    Served from ``_job_name_cache``; only a cache miss hits the jobstore.
+
     Args:
         job_id: The job ID from the event
-        
+
     Returns:
         Job name if available, otherwise job_id or 'N/A'
     """
     if not job_id:
         return 'N/A'
-    
+
+    with _job_name_cache_lock:
+        cached = _job_name_cache.get(job_id)
+    if cached:
+        return cached
+
     try:
         scheduler = get_scheduler(create=False)
         if scheduler:
             job = scheduler.get_job(job_id)
             if job and job.name:
-                return f"{job.name} ({job_id})"
+                display = f"{job.name} ({job_id})"
+                with _job_name_cache_lock:
+                    _job_name_cache[job_id] = display
+                return display
     except Exception:
         pass  # Fall through to return job_id
-    
+
     return job_id
 
 
@@ -337,13 +420,27 @@ def _scheduler_event_listener(event) -> None:
             EVENT_JOB_SUBMITTED
         )
         
-        # Get job ID and name for logging
         job_id = getattr(event, 'job_id', None)
-        job_display = _get_job_name_for_logging(job_id)
-        
+
         # Only log important events to stderr (not routine job add/remove/modify/execute)
         # Routine events are logged at debug level only
         should_log_stderr = event.code not in (EVENT_JOB_ADDED, EVENT_JOB_REMOVED, EVENT_JOB_MODIFIED, EVENT_JOB_EXECUTED, EVENT_JOB_SUBMITTED)
+
+        # Resolve the job name only when something will actually be logged;
+        # routine events at INFO level must not touch the jobstore.
+        if should_log_stderr:
+            job_display = _get_job_name_for_logging(job_id)
+        else:
+            target_logger = heartbeat_logger if job_id == 'scheduler_heartbeat' else logger
+            if target_logger.isEnabledFor(logging.DEBUG):
+                job_display = _get_job_name_for_logging(job_id)
+            else:
+                job_display = job_id or 'N/A'
+
+        if event.code in (EVENT_JOB_REMOVED, EVENT_JOB_MODIFIED):
+            # Removed jobs are gone; modified jobs may have been renamed.
+            _evict_job_name(job_id)
+
         if should_log_stderr:
             event_msg = f"[SCHEDULER EVENT] Code: {event.code}, Job: {job_display}"
             print(event_msg, file=sys.stderr, flush=True)
@@ -360,14 +457,16 @@ def _scheduler_event_listener(event) -> None:
             except:
                 pass
             
-            # Decrement active job count
-            with _active_job_lock:
-                _active_job_count = max(0, _active_job_count - 1)
-                
+            # Decrement active job count (heartbeat never incremented it)
+            if job_id != 'scheduler_heartbeat':
+                with _active_job_lock:
+                    _active_job_count = max(0, _active_job_count - 1)
+
         elif event.code == EVENT_JOB_ERROR:
-            # Decrement active job count
-            with _active_job_lock:
-                _active_job_count = max(0, _active_job_count - 1)
+            # Decrement active job count (heartbeat never incremented it)
+            if job_id != 'scheduler_heartbeat':
+                with _active_job_lock:
+                    _active_job_count = max(0, _active_job_count - 1)
                 
             error_msg = f"❌ SCHEDULER EVENT: Job {job_display} raised exception: {event.exception}"
             print(error_msg, file=sys.stderr, flush=True)
@@ -991,6 +1090,7 @@ def start_scheduler() -> bool:
         
         # Log startup summary
         jobs = scheduler.get_jobs()
+        _cache_job_names(jobs)
         logger.info("="*50)
         logger.info(f"✅ SCHEDULER STARTED - {len(jobs)} jobs registered")
         for job in jobs:
@@ -1019,23 +1119,25 @@ def start_scheduler() -> bool:
         except Exception as e:
             logger.warning(f"  ⚠️ Failed to schedule health check: {e}")
         
-        # Add heartbeat job to update status file for cross-process detection
+        # Remove any legacy persisted heartbeat job (it used to be an
+        # APScheduler interval job in the SQLAlchemy jobstore).
         try:
-            from apscheduler.triggers.interval import IntervalTrigger
-            scheduler.add_job(
-                _update_heartbeat,
-                trigger=IntervalTrigger(seconds=_HEARTBEAT_INTERVAL),
-                id='scheduler_heartbeat',
-                name='Scheduler Heartbeat',
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True
-            )
-            # Also do an immediate heartbeat update
-            _update_heartbeat()
-            logger.debug(f"  💓 Heartbeat job registered (every {_HEARTBEAT_INTERVAL}s)")
+            from apscheduler.jobstores.base import JobLookupError
+            try:
+                scheduler.remove_job('scheduler_heartbeat')
+                logger.info("  🧹 Removed legacy 'scheduler_heartbeat' job from jobstore")
+            except JobLookupError:
+                pass
         except Exception as e:
-            logger.warning(f"  ⚠️ Failed to schedule heartbeat: {e}")
+            logger.debug(f"  Could not remove legacy heartbeat job: {e}")
+
+        # Heartbeat daemon thread updates the status file for cross-process
+        # detection (writes once immediately, then every _HEARTBEAT_INTERVAL).
+        try:
+            _start_heartbeat_thread()
+            logger.debug(f"  💓 Heartbeat thread started (every {_HEARTBEAT_INTERVAL}s)")
+        except Exception as e:
+            logger.warning(f"  ⚠️ Failed to start heartbeat thread: {e}")
 
         # Phase 1 AI task queue plumbing is feature-flagged and dormant until
         # explicitly enabled jobs register concrete handlers.
@@ -1147,7 +1249,9 @@ def shutdown_scheduler() -> None:
         stop_ai_task_workers(wait=True)
     except Exception as e:
         logger.debug(f"Failed to stop AI task workers: {e}")
-    
+
+    _stop_heartbeat_thread(timeout=2)
+
     if _scheduler and _scheduler.running:
         _scheduler_intentional_shutdown = True
         try:
@@ -1896,10 +2000,17 @@ def get_all_jobs_status_batched() -> List[Dict[str, Any]]:
     
     # Batch query 1: Get all running jobs
     running_jobs = {}
+    # One service-role client shared by all batch queries below.
+    client = None
     try:
         from supabase_client import SupabaseClient
         client = SupabaseClient(use_service_role=True)
-        
+    except Exception as e:
+        logger.warning(f"Failed to create Supabase client for job status: {e}")
+
+    try:
+        if client is None:
+            raise RuntimeError("Supabase client unavailable")
         # Get all running executions for our job names
         running_result = client.supabase.table("job_executions")\
             .select("job_name, started_at")\
@@ -1955,25 +2066,29 @@ def get_all_jobs_status_batched() -> List[Dict[str, Any]]:
         except Exception as e:
             logger.debug(f"Failed to fetch live steps for running jobs: {e}")
 
-    # Batch query 2: Get most recent execution status (to check for errors vs success)
+    # Batch query 2: recent finished (success/failed) executions, fetched once and used
+    # both for last_error (most recent per job) and recent_logs (up to 5 per job).
+    history_records: List[Dict[str, Any]] = []
     try:
-        from supabase_client import SupabaseClient
-        client = SupabaseClient(use_service_role=True)
-        
-        # Get most recent execution (success or failed) for each job
-        # We need to see if the *last* run was a failure
-        status_result = client.supabase.table("job_executions")\
-            .select("job_name, status, error_message, completed_at")\
+        if client is None:
+            raise RuntimeError("Supabase client unavailable")
+        history_result = client.supabase.table("job_executions")\
+            .select("*")\
             .in_("job_name", job_names_list)\
             .in_("status", ["success", "failed"])\
             .order("completed_at", desc=True)\
             .limit(200)\
             .execute()
-        
-        if status_result.data:
+        history_records = history_result.data or []
+    except Exception as e:
+        logger.warning(f"Failed to batch query job execution history: {e}")
+
+    # last_error: only set when the MOST RECENT execution was a failure
+    try:
+        if history_records:
             # Group by job_name, keeping only the absolute most recent for each
             job_name_to_latest_status = {}
-            for record in status_result.data:
+            for record in history_records:
                 job_name = record.get('job_name')
                 # Since we ordered by completed_at desc, the first one we see is the latest
                 if job_name not in job_name_to_latest_status:
@@ -1990,28 +2105,14 @@ def get_all_jobs_status_batched() -> List[Dict[str, Any]]:
                         # Job succeeded recently, so clear any error status
                         job_statuses[job_id]['last_error'] = None
     except Exception as e:
-        logger.warning(f"Failed to batch query last errors: {e}")
+        logger.warning(f"Failed to compute last errors from job history: {e}")
     
-    # Batch query 3: Get recent logs for all jobs
-    # We'll get recent executions and group by job_name in memory
+    # recent_logs: built from the same result set, grouped by job_name in memory
     try:
-        from supabase_client import SupabaseClient
-        client = SupabaseClient(use_service_role=True)
-        
-        # Get recent successful/failed executions for all our jobs
-        # Get more than we need, then group by job_name
-        logs_result = client.supabase.table("job_executions")\
-            .select("*")\
-            .in_("job_name", job_names_list)\
-            .in_("status", ["success", "failed"])\
-            .order("completed_at", desc=True)\
-            .limit(200)\
-            .execute()  # Get enough to have recent logs for each job
-        
-        if logs_result.data:
+        if history_records:
             # Group logs by job_name, keeping most recent per job
             job_name_to_logs = {}
-            for record in logs_result.data:
+            for record in history_records:
                 job_name = record.get('job_name')
                 if job_name not in job_name_to_logs:
                     job_name_to_logs[job_name] = []
@@ -2091,7 +2192,7 @@ def get_all_jobs_status_batched() -> List[Dict[str, Any]]:
                     
                     job_statuses[job_id]['recent_logs'] = logs
     except Exception as e:
-        logger.warning(f"Failed to batch query job logs: {e}")
+        logger.warning(f"Failed to build recent logs from job history: {e}")
     
     # Also include in-memory logs (for very recent executions not yet in DB)
     for job_id in job_statuses.keys():

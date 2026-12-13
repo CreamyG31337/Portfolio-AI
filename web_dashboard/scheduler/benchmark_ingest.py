@@ -196,26 +196,14 @@ def emit_benchmark_qc_events(events: list[dict[str, Any]]) -> None:
         log_benchmark_qc_event(ev)
 
 
-def reconcile_benchmark_cache_to_yahoo(
-    client: Any,
-    ticker: str,
-    name: str,
-    start_date: datetime,
-    end_date: datetime,
-    *,
-    sample_max: int = 60,
-    rel_tol: float = 0.02,
-    seed: int = 42,
-) -> None:
-    """After upsert: compare DB closes to a fresh Yahoo pull run through the same validator."""
-    rows = client.get_benchmark_data(ticker, start_date, end_date)
-    if not rows:
-        return
-
+def _download_validated_benchmark_df(
+    ticker: str, name: str, start_date: datetime, end_date: datetime
+) -> pd.DataFrame | None:
+    """Fresh Yahoo pull for ``ticker`` run through ``validate_and_repair_benchmark_df``."""
     try:
         import yfinance as yf
     except ImportError:
-        return
+        return None
 
     raw = yf.download(
         ticker,
@@ -225,7 +213,7 @@ def reconcile_benchmark_cache_to_yahoo(
         auto_adjust=False,
     )
     if raw.empty:
-        return
+        return None
 
     raw = raw.reset_index()
     if hasattr(raw.columns, "levels"):
@@ -236,10 +224,46 @@ def reconcile_benchmark_cache_to_yahoo(
             raw[col] = pd.to_numeric(raw[col], errors="coerce")
     raw = raw.dropna(subset=["Date", "Close"]).sort_values("Date").reset_index(drop=True)
     if raw.empty:
-        return
+        return None
 
     processed, _ = validate_and_repair_benchmark_df(raw, ticker, name)
     if processed.empty:
+        return None
+
+    return processed
+
+
+def reconcile_benchmark_cache_to_yahoo(
+    client: Any,
+    ticker: str,
+    name: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    sample_max: int = 60,
+    rel_tol: float = 0.02,
+    seed: int = 42,
+    validated_df: pd.DataFrame | None = None,
+) -> None:
+    """After upsert: compare DB closes to Yahoo closes run through the same validator.
+
+    ``validated_df`` is the frame the caller already downloaded and ran through
+    ``validate_and_repair_benchmark_df`` for this window (``Date`` + ``Close``).
+    When given and non-empty it is used directly, skipping a second identical
+    Yahoo download. When ``None`` a fresh Yahoo pull is made, as before.
+    """
+    rows = client.get_benchmark_data(ticker, start_date, end_date)
+    if not rows:
+        return
+
+    if validated_df is not None and not validated_df.empty:
+        processed = validated_df[["Date", "Close"]].copy()
+        processed["Date"] = pd.to_datetime(processed["Date"], errors="coerce")
+        processed["Close"] = pd.to_numeric(processed["Close"], errors="coerce")
+        processed = processed.dropna(subset=["Date", "Close"])
+    else:
+        processed = _download_validated_benchmark_df(ticker, name, start_date, end_date)
+    if processed is None or processed.empty:
         return
 
     processed["Date"] = pd.to_datetime(processed["Date"]).dt.normalize()

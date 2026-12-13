@@ -206,6 +206,9 @@ def benchmark_refresh_job() -> None:
 
                 data, qc_events = validate_and_repair_benchmark_df(data, ticker, name)
                 emit_benchmark_qc_events(qc_events)
+                # Same frame the reconcile step used to re-download and re-validate;
+                # taken before the outlier drop below, which returns a new frame.
+                validated_for_reconcile = data
                 if len(data) < 3:
                     logger.warning(
                         "Insufficient rows after futures sanitize for %s (%s)",
@@ -296,7 +299,12 @@ def benchmark_refresh_job() -> None:
                     logger.info(f"✅ Cached {len(rows)} rows for {name} ({ticker})")
                     try:
                         reconcile_benchmark_cache_to_yahoo(
-                            client, ticker, name, start_date, end_date
+                            client,
+                            ticker,
+                            name,
+                            start_date,
+                            end_date,
+                            validated_df=validated_for_reconcile,
                         )
                     except Exception as rec_err:
                         logger.warning(
@@ -446,6 +454,9 @@ def refresh_exchange_rates_job() -> None:
 
 
 
+_UNSET = object()
+
+
 def _process_performance_metrics_for_date(
     client,
     target_date: date,
@@ -494,7 +505,10 @@ def _process_performance_metrics_for_date(
     
     # Load exchange rates if needed for USD conversion
     from exchange_rates_utils import get_exchange_rate_for_date_from_db
-    
+
+    # USD->CAD rate for target_date, looked up at most once per call.
+    usd_to_cad_rate = _UNSET
+
     for pos in positions_data:
         fund = pos['fund']
         original_currency = pos.get('currency', 'CAD')
@@ -524,11 +538,13 @@ def _process_performance_metrics_for_date(
 
             # Convert USD to CAD if needed
             if currency == "USD":
-                rate = get_exchange_rate_for_date_from_db(
-                    datetime.combine(target_date, dt_time(0, 0, 0)),
-                    "USD",
-                    "CAD",
-                )
+                if usd_to_cad_rate is _UNSET:
+                    usd_to_cad_rate = get_exchange_rate_for_date_from_db(
+                        datetime.combine(target_date, dt_time(0, 0, 0)),
+                        "USD",
+                        "CAD",
+                    )
+                rate = usd_to_cad_rate
                 if rate:
                     rate_decimal = Decimal(str(rate))
                     total_value *= rate_decimal
@@ -544,18 +560,20 @@ def _process_performance_metrics_for_date(
     rows_inserted = 0
     rows_skipped = 0
     upsert_batch = []
+    existing_funds: set[str] = set()
+    if skip_existing:
+        # One query for all funds instead of one per fund.
+        existing = client.supabase.table("performance_metrics")\
+            .select("fund")\
+            .eq("date", str(target_date))\
+            .in_("fund", list(fund_totals.keys()))\
+            .execute()
+        existing_funds = {row["fund"] for row in (existing.data or []) if row.get("fund")}
+
     for fund, totals in fund_totals.items():
-        # Check if we should skip existing entries
-        if skip_existing:
-            existing = client.supabase.table("performance_metrics")\
-                .select("id")\
-                .eq("fund", fund)\
-                .eq("date", str(target_date))\
-                .execute()
-            
-            if existing.data:
-                rows_skipped += 1
-                continue  # This fund+date already exists, skip
+        if fund in existing_funds:
+            rows_skipped += 1
+            continue  # This fund+date already exists, skip
         
         performance_pct = (
             (float(totals['unrealized_pnl']) / float(totals['cost_basis']) * 100)

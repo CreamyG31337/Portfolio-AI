@@ -306,11 +306,16 @@ def run_split_guard(
     apply: bool = True,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     refresh_metrics: bool = True,
+    trades_by_fund: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[SplitPlan]:
     """Check every held ticker in ``funds`` for unapplied splits; apply the confirmed ones.
 
     ``client`` is a SupabaseClient (service role). Returns every plan considered,
     so callers and the CLI can print them. Never raises for a single ticker.
+
+    ``trades_by_fund`` lets a caller that already loaded ``trade_log`` (ordered by
+    date, id) pass it in, so it is not fetched twice. Funds missing from it are
+    fetched as usual.
     """
     from supabase_pagination import fetch_all_rows
     from utils.trade_reason import is_trade_sell
@@ -321,14 +326,17 @@ def run_split_guard(
 
     for fund in funds:
         try:
-            trades = fetch_all_rows(
-                client,
-                "trade_log",
-                select="id, fund, ticker, date, action, reason, shares, price",
-                filters=[("fund", "eq", fund)],
-                order="date",
-                order_secondary="id",
-            )
+            if trades_by_fund is not None and fund in trades_by_fund:
+                trades = trades_by_fund[fund]
+            else:
+                trades = fetch_all_rows(
+                    client,
+                    "trade_log",
+                    select="id, fund, ticker, date, action, reason, shares, price",
+                    filters=[("fund", "eq", fund)],
+                    order="date",
+                    order_secondary="id",
+                )
             recorded = _recorded_ex_dates(sb, fund)
         except Exception as e:
             logger.warning("split_guard: could not load %s: %s", fund, e)
