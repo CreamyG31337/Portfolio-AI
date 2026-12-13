@@ -20,7 +20,7 @@ import re
 import logging
 import time
 from typing import List, Dict, Optional, Any, Tuple
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import pandas as pd
 
 from supabase_client import SupabaseClient
@@ -190,6 +190,78 @@ class TickerAnalysisService:
         except Exception as e:
             logger.warning(f"Error checking recent analysis for {ticker}: {e}")
             return False
+
+    def _bulk_recently_analyzed(self, tickers: list[str]) -> set[str]:
+        """Upper-cased tickers analyzed within SKIP_IF_ANALYZED_WITHIN_HOURS.
+
+        One query for the whole candidate list; same table, column and cutoff
+        as ``_recently_analyzed``. On error, nothing counts as recent (matching
+        ``_recently_analyzed``'s per-ticker fallback).
+        """
+        uppers = sorted({t.upper() for t in tickers if t})
+        if not uppers:
+            return set()
+        try:
+            rows = self.postgres.execute_query("""
+                SELECT DISTINCT ticker FROM ticker_analysis
+                WHERE ticker = ANY(%s)
+                AND updated_at > NOW() - make_interval(hours => %s)
+            """, (uppers, self.SKIP_IF_ANALYZED_WITHIN_HOURS))
+            return {str(r.get('ticker') or '').upper() for r in rows or []}
+        except Exception as e:
+            logger.warning(f"Error bulk-checking recent analysis: {e}")
+            return set()
+
+    def _bulk_skip_set(self, tickers: list[str]) -> set[str] | None:
+        """Upper-cased candidate tickers the skip list says to skip, in one query.
+
+        Mirrors ``AISkipListManager.should_skip``: a NULL ``skip_until`` or an
+        unparseable one means skip forever; otherwise skip until that time.
+        Returns ``None`` when a bulk read is not possible (a skip list that is
+        not an ``AISkipListManager``, or a query error), and the caller then
+        falls back to per-ticker ``should_skip``.
+        """
+        if not isinstance(self.skip_list, AISkipListManager):
+            return None
+        try:
+            from supabase_pagination import fetch_all_rows
+            rows = fetch_all_rows(
+                self.skip_list.supabase, 'ai_analysis_skip_list',
+                select='ticker, skip_until', order='ticker',
+            )
+        except Exception as e:
+            logger.warning(f"Bulk skip-list read failed, checking per ticker: {e}")
+            return None
+
+        now = datetime.now(UTC)
+        decisions: dict[str, bool] = {}
+        for row in rows:
+            t = str(row.get('ticker') or '').upper().strip()
+            if not t:
+                continue
+            skip_until = row.get('skip_until')
+            if skip_until is None:
+                decisions[t] = True
+                continue
+            try:
+                decisions[t] = now < datetime.fromisoformat(
+                    str(skip_until).replace('Z', '+00:00')
+                )
+            except Exception:
+                decisions[t] = True
+
+        cache = getattr(self.skip_list, '_cache', None)
+        skipped: set[str] = set()
+        for ticker in tickers:
+            t = (ticker or '').upper().strip()
+            if not t:
+                continue
+            decision = decisions.get(t, False)
+            if isinstance(cache, dict):
+                cache[t] = decision
+            if decision:
+                skipped.add(t)
+        return skipped
 
     def _resolve_analysis_model(self, model_override: Optional[str]) -> str:
         """Resolve which model to use for analysis."""
@@ -1436,9 +1508,10 @@ class TickerAnalysisService:
         # Test-suite runs leave TEST_* funds with fixture positions (STOCK1,
         # FIFO, COMPLEX, ...) in prod Supabase; without the fund filter the
         # nightly job burns real LLM cycles on them and pollutes stance_history.
-        # `portfolio_positions` has tens of thousands of rows (one per fund/date),
-        # but `select('ticker').execute()` is silently capped at 1000 by the
-        # Supabase client. Paginate explicitly so we see every holding.
+        # Read the `latest_positions` view (current snapshot, shares > 0) rather
+        # than scanning the whole historical `portfolio_positions` table, which
+        # has tens of thousands of rows including long-exited tickers. Still
+        # paginate: `.execute()` is silently capped at 1000 rows.
         try:
             production_funds: list[str] = []
             try:
@@ -1460,8 +1533,8 @@ class TickerAnalysisService:
                     return q.in_('fund', production_funds)
                 return q
             batch = fetch_all_rows(
-                self.supabase, 'portfolio_positions', select='ticker',
-                apply_query=apply_funds, order='id'
+                self.supabase, 'latest_positions', select='ticker, fund',
+                apply_query=apply_funds, order='fund', order_secondary='ticker'
             )
             for row in batch:
                 ticker = row.get('ticker')
@@ -1483,13 +1556,20 @@ class TickerAnalysisService:
         except Exception as e:
             logger.warning(f"Error fetching watched tickers: {e}")
 
-        # Filter out skip list and recently analyzed
-        filtered: List[Tuple[str, int]] = []
+        # Filter out skip list and recently analyzed (one bulk query each
+        # instead of two queries per candidate).
+        candidate_names = [t for t, _ in tickers]
+        skipped = self._bulk_skip_set(candidate_names)
+        recent = self._bulk_recently_analyzed(candidate_names)
+        filtered: list[tuple[str, int]] = []
         for ticker, priority in tickers:
-            if self.skip_list.should_skip(ticker):
+            is_skipped = (
+                skipped is None and self.skip_list.should_skip(ticker)
+            ) or (skipped is not None and ticker.upper().strip() in skipped)
+            if is_skipped:
                 stats["filtered_by_skip_list"] += 1
                 continue
-            if self._recently_analyzed(ticker):
+            if ticker.upper() in recent:
                 stats["filtered_by_recently_analyzed"] += 1
                 continue
             filtered.append((ticker, priority))

@@ -183,7 +183,7 @@ class _RangeSupabaseRaw:
         self._funds = funds_rows or []
 
     def table(self, name):
-        if name == "portfolio_positions":
+        if name == "latest_positions":
             return _RangeQuery(list(self._holdings))
         if name == "ai_analysis_queue":
             return _RangeQuery(list(self._manual))
@@ -231,7 +231,7 @@ def test_get_tickers_to_analyze_filters_holdings_to_production_funds(monkeypatch
     """Fixture positions from TEST_* funds must not reach the nightly LLM run.
 
     Observed 2026-06-10: test-suite leftovers (STOCK1, FIFO, ...) in prod
-    portfolio_positions were analyzed with real models and polluted the
+    positions were analyzed with real models and polluted the
     brand-new stance_history ledger.
     """
     holdings = [

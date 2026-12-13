@@ -243,6 +243,8 @@ def ticker_meta_analysis_job() -> None:
                     requested_by=None,
                     model_override=preferred_model,
                     force=True,
+                    # Reuse the bundle needs_refresh() just built (12-15 queries).
+                    prebuilt_bundle=meta_service.take_refresh_bundle(ticker),
                 )
                 processed += 1
             except Exception as exc:

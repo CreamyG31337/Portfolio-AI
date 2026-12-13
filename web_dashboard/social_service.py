@@ -196,22 +196,25 @@ class SocialSentimentService:
         """
         try:
             self.postgres = postgres_client or PostgresClient()
-            self.supabase = supabase_client or SupabaseClient()
-            self.ollama = ollama_client or get_ollama_client()
-            self.reddit = reddit_client or get_reddit_client()
-            
         except Exception as e:
             logger.error(f"Failed to initialize PostgresClient: {e}")
             raise
-        
+
+        # Service role: the scheduler writes social_metrics. (An anon client used to be
+        # built first and then thrown away; construct each client exactly once.)
         try:
             self.supabase = supabase_client or SupabaseClient(use_service_role=True)
         except Exception as e:
             logger.error(f"Failed to initialize SupabaseClient: {e}")
             raise
-        
+
         self.ollama = ollama_client or get_ollama_client()
+        self.reddit = reddit_client or get_reddit_client()
         self.web_fetch = get_web_fetch_client()
+        # Set False by the scheduler when its startup health check fails, so StockTwits
+        # goes straight to the direct request instead of paying FlareSolverr's
+        # timeout/connection-refused latency on every ticker.
+        self.flaresolverr_available: bool = True
     
     def _reddit_search_queries(self, ticker: str) -> List[str]:
         """Build high-signal Reddit search queries for a ticker."""
@@ -364,12 +367,14 @@ class SocialSentimentService:
         """
         url = f"https://api.stocktwits.com/api/2/streams/symbol/{ticker}.json"
         
-        # Try FlareSolverr first to bypass Cloudflare protection
+        # Try FlareSolverr first to bypass Cloudflare protection (unless known down)
         data = None
-        try:
-            data = self.make_flaresolverr_request(url)
-        except Exception as e:
-            logger.debug(f"FlareSolverr request failed for {ticker}: {e}")
+        # getattr: tests and benchmark scripts build the service via __new__.
+        if getattr(self, "flaresolverr_available", True):
+            try:
+                data = self.make_flaresolverr_request(url)
+            except Exception as e:
+                logger.debug(f"FlareSolverr request failed for {ticker}: {e}")
         
         # Fallback to direct request if FlareSolverr failed or unavailable
         if data is None:

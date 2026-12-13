@@ -29,6 +29,13 @@ from ticker_analysis_service import extract_json
 
 logger = logging.getLogger(__name__)
 
+# Sentinel for "not fetched yet" so a cached ``None`` result is still a hit.
+_UNSET: Any = object()
+
+# (bundle text, primary standard row, evidence manifest), as returned by
+# ``build_artifact_bundle_with_evidence``.
+ArtifactBundle = tuple[str, dict[str, Any] | None, dict[str, Any]]
+
 
 def artifact_bundle_digest(bundle: str) -> str:
     """SHA-256 hex of UTF-8 bundle text (same bytes the meta LLM sees)."""
@@ -82,6 +89,11 @@ class TickerMetaAnalysisService:
         self._insider_clusters_cache: list[dict[str, Any]] | None = None
         self._track_record_cache: dict[str, Any] | None = None
         self._track_record_cache_tried = False
+        # market_daily_brief is one global row; query it once per instance.
+        self._market_brief_cache: Any = _UNSET
+        # Bundle built by the last needs_refresh(), handed to run_meta_analysis
+        # via take_refresh_bundle() so the job does not build it twice.
+        self._refresh_bundle: tuple[str, ArtifactBundle] | None = None
 
     def _resolve_model(self, model_override: str | None) -> str:
         if model_override:
@@ -158,17 +170,33 @@ class TickerMetaAnalysisService:
         the current bundle (social/articles/congress/standard snapshots), or when the
         row predates digest tracking (NULL digest).
         """
-        bundle, primary = self.build_artifact_bundle(ticker)
+        built = self.build_artifact_bundle_with_evidence(ticker)
+        bundle, primary, _evidence = built
         if not primary:
+            self._refresh_bundle = None
             return False, None
-        digest = artifact_bundle_digest(bundle)
+        self._refresh_bundle = (ticker.upper().strip(), built)
+        return self._digest_is_stale(ticker, bundle), primary
+
+    def _digest_is_stale(self, ticker: str, bundle: str) -> bool:
+        """True when there is no meta row or its stored digest differs from ``bundle``."""
         meta = self.fetch_meta_row(ticker)
         if not meta:
-            return True, primary
-        stored = meta.get("artifact_bundle_digest")
-        if stored != digest:
-            return True, primary
-        return False, primary
+            return True
+        return meta.get("artifact_bundle_digest") != artifact_bundle_digest(bundle)
+
+    def take_refresh_bundle(self, ticker: str) -> ArtifactBundle | None:
+        """Return (once) the bundle the last ``needs_refresh(ticker)`` built.
+
+        Pass it to ``run_meta_analysis(..., prebuilt_bundle=...)`` to skip a second
+        build. Returns None when the last check was for a different ticker or the
+        bundle was already taken.
+        """
+        cached = self._refresh_bundle
+        self._refresh_bundle = None
+        if cached and cached[0] == ticker.upper().strip():
+            return cached[1]
+        return None
 
     def _fetch_social_snippets(self, ticker: str) -> list[dict[str, Any]]:
         return self.postgres.execute_query(
@@ -231,7 +259,13 @@ class TickerMetaAnalysisService:
             return None
 
     def _fetch_market_brief_snippet(self) -> dict[str, Any] | None:
-        """Fetch the latest market regime brief for global context."""
+        """Fetch the latest market regime brief for global context.
+
+        Cached per instance (including a ``None`` result): it is one global row,
+        and a job run builds bundles for up to hundreds of tickers.
+        """
+        if self._market_brief_cache is not _UNSET:
+            return self._market_brief_cache
         rows = self.postgres.execute_query(
             """
             SELECT brief_date, headline, narrative, regime_json, updated_at
@@ -240,7 +274,8 @@ class TickerMetaAnalysisService:
             LIMIT 1
             """
         )
-        return rows[0] if rows else None
+        self._market_brief_cache = rows[0] if rows else None
+        return self._market_brief_cache
 
     def _fetch_congress_snippets(self, ticker: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         trade_rows: list[dict[str, Any]] = []
@@ -866,15 +901,25 @@ class TickerMetaAnalysisService:
         model_override: str | None = None,
         force: bool = False,
         model_chain_override: Sequence[str] | None = None,
+        prebuilt_bundle: ArtifactBundle | None = None,
     ) -> dict[str, Any] | None:
+        """Run meta synthesis for ``ticker``.
+
+        ``prebuilt_bundle`` is a bundle just built for this ticker (from
+        ``take_refresh_bundle``); when given, it is used instead of building again.
+        """
         ticker_u = ticker.upper().strip()
-        bundle, primary, evidence = self.build_artifact_bundle_with_evidence(ticker_u)
+        if isinstance(prebuilt_bundle, tuple) and len(prebuilt_bundle) == 3:
+            bundle, primary, evidence = prebuilt_bundle
+        else:
+            bundle, primary, evidence = self.build_artifact_bundle_with_evidence(ticker_u)
         if not primary:
             logger.warning("Meta analysis skipped for %s: no standard ticker_analysis", ticker_u)
             return None
 
         if not force:
-            need, _ = self.needs_refresh(ticker_u)
+            # Same check as needs_refresh(), on the bundle already in hand.
+            need = self._digest_is_stale(ticker_u, bundle)
             if not need:
                 existing = self.fetch_meta_row(ticker_u)
                 if existing:

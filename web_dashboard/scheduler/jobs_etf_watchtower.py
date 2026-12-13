@@ -816,9 +816,22 @@ def fetch_vaneck_holdings(etf_ticker: str, xlsx_url: str, date: Optional[datetim
             logger.error(f"❌ Could not find header row in VanEck XLSX for {etf_ticker}")
             return None
         
-        # Re-read with correct header
-        df = pd.read_excel(BytesIO(response.content), header=header_row_idx)
-        df.columns = df.columns.astype(str).str.strip()
+        # ⚡ Slice the already-parsed sheet instead of parsing the XLSX a second time.
+        # Header names mirror what read_excel(header=idx) produced: blank cells
+        # become "Unnamed: N" and repeated names get ".1", ".2" suffixes.
+        columns = []
+        seen: Dict[str, int] = {}
+        for pos, value in enumerate(df_raw.iloc[header_row_idx].tolist()):
+            name = f"Unnamed: {pos}" if pd.isna(value) else str(value).strip()
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}.{seen[name]}"
+            else:
+                seen[name] = 0
+            columns.append(name)
+        df = df_raw.iloc[header_row_idx + 1:].reset_index(drop=True)
+        df.columns = columns
+        df = df.dropna(how='all')
         
         # Map columns to standard schema
         column_mapping = {}
@@ -1078,29 +1091,28 @@ def save_holdings_snapshot(pc: PostgresClient, etf_ticker: str, holdings: pd.Dat
         logger.error(f"❌ No valid records to save for {etf_ticker}")
         return
     
+    # A multi-row INSERT ... ON CONFLICT DO UPDATE fails if one statement touches
+    # the same conflict key twice, so keep only the last record per key.
+    records = list({(r[0], r[1], r[2]): r for r in records}.values())
+
     # Batch upsert with error handling using PostgresClient
     try:
+        from psycopg2.extras import execute_values
+
         batch_size = 500
         with pc.get_connection() as conn:
             cursor = conn.cursor()
-            
-            for i in range(0, len(records), batch_size):
-                batch = records[i:i + batch_size]
-                
-                # Use executemany with ON CONFLICT for upsert
-                cursor.executemany("""
-                    INSERT INTO etf_holdings_log 
-                    (date, etf_ticker, holding_ticker, holding_name, shares_held, weight_percent)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (date, etf_ticker, holding_ticker) DO UPDATE SET
-                        holding_name = EXCLUDED.holding_name,
-                        shares_held = EXCLUDED.shares_held,
-                        weight_percent = EXCLUDED.weight_percent
-                """, batch)
-                
-                if len(records) > batch_size:
-                    logger.debug(f"  Saved batch {i//batch_size + 1} ({len(batch)} records)")
-            
+            # ⚡ execute_values sends one multi-row INSERT per page instead of
+            # executemany's one round-trip per row.
+            execute_values(cursor, """
+                INSERT INTO etf_holdings_log
+                (date, etf_ticker, holding_ticker, holding_name, shares_held, weight_percent)
+                VALUES %s
+                ON CONFLICT (date, etf_ticker, holding_ticker) DO UPDATE SET
+                    holding_name = EXCLUDED.holding_name,
+                    shares_held = EXCLUDED.shares_held,
+                    weight_percent = EXCLUDED.weight_percent
+            """, records, page_size=batch_size)
             conn.commit()
         
         logger.info(f"💾 Saved {len(records)} holdings for {etf_ticker} on {date_str}")
@@ -1151,12 +1163,50 @@ def upsert_securities_metadata(db: SupabaseClient, df: pd.DataFrame, provider: s
         if not records:
             return
             
-        # Batch upsert
-        db.supabase.table('securities').upsert(records).execute()
+        # Chunked batch upsert keeps each HTTP payload a manageable size
+        chunk_size = 500
+        for i in range(0, len(records), chunk_size):
+            db.supabase.table('securities').upsert(records[i:i + chunk_size]).execute()
         logger.info(f"ℹ️  Upserted metadata for {len(records)} securities from {provider}")
-        
+
     except Exception as e:
         logger.error(f"❌ Error upserting securities metadata: {e}")
+
+
+SECURITY_METADATA_COLUMNS = ['ticker', 'name', 'sector', 'industry', 'currency']
+
+
+def merge_securities_metadata(frames: List[pd.DataFrame]) -> pd.DataFrame:
+    """Combine holdings from several ETFs into one row per ticker.
+
+    For each column the first non-null value across ETFs wins, so a ticker whose
+    sector is missing in one fund's file picks it up from another fund's file.
+    """
+    parts = [
+        f[[c for c in SECURITY_METADATA_COLUMNS if c in f.columns]]
+        for f in frames
+        if f is not None and 'ticker' in f.columns and not f.empty
+    ]
+    if not parts:
+        return pd.DataFrame(columns=['ticker'])
+    combined = pd.concat(parts, ignore_index=True)
+    combined = combined[combined['ticker'].notna()]
+    # groupby().first() skips nulls per column
+    return combined.groupby('ticker', as_index=False, sort=False).first()
+
+
+def flush_securities_metadata(db: SupabaseClient, frames: List[pd.DataFrame], providers: List[str]):
+    """Upsert the metadata collected over the whole run in one deduplicated pass."""
+    if not frames:
+        return
+    try:
+        merged = merge_securities_metadata(frames)
+    except Exception as e:
+        logger.error(f"❌ Error merging securities metadata: {e}")
+        return
+    if merged.empty:
+        return
+    upsert_securities_metadata(db, merged, ', '.join(sorted(set(providers))))
 
 
 def upsert_etf_metadata(db: SupabaseClient, etf_tickers: List[str]):
@@ -1314,7 +1364,9 @@ def etf_watchtower_job():
     total_changes = 0
     successful_etfs = []
     failed_etfs = []
-    
+    metadata_frames: List[pd.DataFrame] = []
+    metadata_providers: List[str] = []
+
     try:
         for etf_ticker, config in ETF_CONFIGS.items():
             try:
@@ -1369,9 +1421,11 @@ def etf_watchtower_job():
                 else:
                     logger.info(f"ℹ️ {etf_ticker}: First snapshot - saving holdings but skipping article generation (no historical data to compare)")
                 
-                # 5. Upsert holdings metadata (to Supabase) & Save snapshot (to Research DB)
-                # 4. Upsert holdings metadata (to Supabase)
-                upsert_securities_metadata(db, today_holdings, config['provider'])
+                # 4. Queue holdings metadata; it is upserted to Supabase once,
+                #    deduplicated across ETFs, after the loop.
+                metadata_frames.append(today_holdings)
+                metadata_providers.append(config['provider'])
+                # 5. Save snapshot (to Research DB)
                 save_holdings_snapshot(pc, etf_ticker, today_holdings, today)
                 
                 successful_etfs.append(etf_ticker)
@@ -1381,7 +1435,11 @@ def etf_watchtower_job():
                 failed_etfs.append(etf_ticker)
                 logger.error(f"❌ Error processing {etf_ticker}: {e}", exc_info=True)
                 continue
-        
+
+        # One deduplicated securities upsert for every ETF's holdings
+        flush_securities_metadata(db, metadata_frames, metadata_providers)
+        metadata_frames = []
+
         # Batch upsert all successful ETF metadata at the end
         if successful_etfs:
             upsert_etf_metadata(db, successful_etfs)
@@ -1409,6 +1467,9 @@ def etf_watchtower_job():
             pass
             
     except Exception as e:
+        # Don't lose the securities metadata gathered before the failure
+        flush_securities_metadata(db, metadata_frames, metadata_providers)
+
         # Batch upsert all successful ETF metadata at the end
         if successful_etfs:
             upsert_etf_metadata(db, successful_etfs)

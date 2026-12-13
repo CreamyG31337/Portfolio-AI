@@ -44,6 +44,10 @@ _ETF_GROUP_ENQUEUE_PRIORITY = 10
 # would have processed in one window. The worker pool runs all enqueued tasks
 # concurrently, so this stays modest to keep a steady cadence per cron.
 _MAX_ETF_GROUPS_PER_RUN = MAX_ITEMS_PER_RUN
+# Timezone slack between a holdings date and the queue row's created_at.
+_CREATED_AT_BUFFER_DAYS = 2
+# PostgREST IN-list / bulk-insert chunk size for ai_analysis_queue.
+_QUEUE_CHUNK_SIZE = 100
 
 
 def _etf_group_analysis_queue_mode_enabled() -> bool:
@@ -245,7 +249,13 @@ def get_pending_etf_analysis(
     try:
         if lookback_days is None:
             lookback_days = get_etf_queue_lookback_days()
-        cutoff = (datetime.now(UTC).date() - timedelta(days=max(1, lookback_days) - 1)).isoformat()
+        cutoff_date = datetime.now(UTC).date() - timedelta(days=max(1, lookback_days) - 1)
+        cutoff = cutoff_date.isoformat()
+        # A queue row is created on/after its holdings date, so any row whose
+        # target date is >= cutoff was created no earlier than cutoff (minus a
+        # small timezone buffer). Bounding created_at stops every run from
+        # paging through months of dead ``failed`` rows.
+        created_cutoff = (cutoff_date - timedelta(days=_CREATED_AT_BUFFER_DAYS)).isoformat()
 
         db = SupabaseClient(use_service_role=True)
         rows: list[dict[str, Any]] = []
@@ -257,6 +267,7 @@ def get_pending_etf_analysis(
                 .select("*")
                 .eq("analysis_type", "etf_group")
                 .in_("status", ["pending", "failed"])
+                .gte("created_at", created_cutoff)
                 .order("created_at", desc=True)
                 .order("id")
                 .range(offset, offset + page_size - 1)
@@ -278,16 +289,18 @@ def get_pending_etf_analysis(
         return []
 
 
-def _article_exists(repo: ResearchRepository, etf_ticker: str, day_str: str) -> bool:
-    url = f"etf-analysis://{etf_ticker.upper()}/{day_str}"
-    try:
-        rows = repo.client.execute_query(
-            "SELECT 1 FROM research_articles WHERE url = %s LIMIT 1",
-            (url,),
-        )
-        return bool(rows)
-    except Exception:
-        return False
+def _queue_row(target_key: str) -> dict[str, Any]:
+    return {
+        "analysis_type": "etf_group",
+        "target_key": target_key,
+        "priority": 0,
+        "status": "pending",
+    }
+
+
+def _is_duplicate_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "duplicate" in text or "unique" in text
 
 
 def queue_recent_missing_etf_analysis(
@@ -299,40 +312,85 @@ def queue_recent_missing_etf_analysis(
         pc = repo.client
         if lookback_days is None:
             lookback_days = get_etf_queue_lookback_days(pc)
+        if lookback_days <= 0:
+            return 0
         today = datetime.now(UTC).date()
+        # Same window as the old per-day loop: today - (lookback_days - 1) .. today.
+        cutoff_str = (today - timedelta(days=lookback_days - 1)).strftime("%Y-%m-%d")
+        today_str = today.strftime("%Y-%m-%d")
+
+        # One query instead of (1 per day + 1 per ETF/day) round trips.
+        # etf_holdings_changes is a window-function view over the whole log,
+        # so each extra query re-scanned the full history.
+        rows = pc.execute_query(
+            """
+            SELECT DISTINCT UPPER(c.etf_ticker) AS etf_ticker,
+                   TO_CHAR(c.date::date, 'YYYY-MM-DD') AS day_str
+            FROM etf_holdings_changes c
+            WHERE c.date >= %s::date AND c.date <= %s::date
+              AND c.etf_ticker IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM research_articles r
+                  WHERE r.url = 'etf-analysis://' || UPPER(c.etf_ticker) || '/'
+                               || TO_CHAR(c.date::date, 'YYYY-MM-DD')
+              )
+            ORDER BY day_str DESC, etf_ticker ASC
+            """,
+            (cutoff_str, today_str),
+        )
+        candidate_keys: list[str] = []
+        seen: set[str] = set()
+        for row in rows or []:
+            etf_ticker = str(row.get("etf_ticker") or "").upper().strip()
+            day_str = str(row.get("day_str") or "").strip()
+            if not etf_ticker or not day_str:
+                continue
+            key = f"{etf_ticker}_{day_str}"
+            if key not in seen:
+                seen.add(key)
+                candidate_keys.append(key)
+        if not candidate_keys:
+            return 0
+
+        db = SupabaseClient(use_service_role=True)
+        table = db.supabase.table
+
+        already_pending: set[str] = set()
+        for i in range(0, len(candidate_keys), _QUEUE_CHUNK_SIZE):
+            chunk = candidate_keys[i : i + _QUEUE_CHUNK_SIZE]
+            result = (
+                table("ai_analysis_queue")
+                .select("target_key")
+                .eq("analysis_type", "etf_group")
+                .eq("status", "pending")
+                .in_("target_key", chunk)
+                .execute()
+            )
+            already_pending.update(
+                str(r.get("target_key")) for r in (result.data or []) if r.get("target_key")
+            )
+
+        new_keys = [k for k in candidate_keys if k not in already_pending]
         queued = 0
-        for offset in range(lookback_days):
-            day = today - timedelta(days=offset)
-            day_str = day.strftime("%Y-%m-%d")
-            rows = pc.execute_query(
-                """
-                SELECT DISTINCT etf_ticker
-                FROM etf_holdings_changes
-                WHERE date = %s
-                """,
-                (day_str,),
-            )
-            etf_tickers = sorted(
-                {str(row["etf_ticker"]).upper() for row in (rows or []) if row.get("etf_ticker")}
-            )
-            for etf_ticker in etf_tickers:
-                if _article_exists(repo, etf_ticker, day_str):
-                    continue
-                target_key = f"{etf_ticker}_{day_str}"
-                try:
-                    SupabaseClient(use_service_role=True).supabase.table("ai_analysis_queue").insert(
-                        {
-                            "analysis_type": "etf_group",
-                            "target_key": target_key,
-                            "priority": 0,
-                            "status": "pending",
-                        }
-                    ).execute()
-                    queued += 1
-                except Exception as exc:
-                    # unique_pending_analysis: duplicate pending row is fine
-                    if "duplicate" not in str(exc).lower() and "unique" not in str(exc).lower():
-                        logger.debug("Queue insert skip %s: %s", target_key, exc)
+        for i in range(0, len(new_keys), _QUEUE_CHUNK_SIZE):
+            chunk = new_keys[i : i + _QUEUE_CHUNK_SIZE]
+            payload = [_queue_row(k) for k in chunk]
+            try:
+                table("ai_analysis_queue").insert(payload).execute()
+                queued += len(chunk)
+            except Exception as exc:
+                # A concurrent run may have queued one of these keys
+                # (unique_pending_analysis). Retry row by row so one duplicate
+                # does not drop the rest of the chunk.
+                logger.debug("Batch queue insert failed (%s); retrying per row", exc)
+                for key in chunk:
+                    try:
+                        table("ai_analysis_queue").insert(_queue_row(key)).execute()
+                        queued += 1
+                    except Exception as row_exc:
+                        if not _is_duplicate_error(row_exc):
+                            logger.debug("Queue insert skip %s: %s", key, row_exc)
         if queued:
             logger.info("Queued %s ETF group analysis item(s) for last %s day(s)", queued, lookback_days)
         return queued

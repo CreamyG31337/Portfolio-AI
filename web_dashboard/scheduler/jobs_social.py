@@ -8,6 +8,7 @@ Jobs for fetching and managing social sentiment data from StockTwits and Reddit.
 import logging
 import time
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -189,7 +190,10 @@ def fetch_social_sentiment_job() -> None:
         if get_web_fetch_client().check_health():
             logger.info("✅ FlareSolverr is available")
         else:
-            logger.warning("⚠️  FlareSolverr unavailable - will fallback to direct requests")
+            # Skip FlareSolverr for StockTwits for the whole run rather than paying its
+            # timeout on every ticker before the direct-request fallback.
+            service.flaresolverr_available = False
+            logger.warning("⚠️  FlareSolverr unavailable - StockTwits will use direct requests this run")
 
         from reddit_client import check_reddit_connectivity
 
@@ -274,86 +278,92 @@ def fetch_social_sentiment_job() -> None:
         total_tickers = len(all_tickers)
         logger.info(f"📊 Processing {total_tickers} tickers (max {MAX_TICKER_DURATION}s per ticker, {MAX_JOB_DURATION}s total)")
         
-        for idx, ticker in enumerate(all_tickers, 1):
-            # Check overall job timeout
-            elapsed = time.time() - start_time
-            if elapsed > MAX_JOB_DURATION:
-                remaining = total_tickers - idx + 1
-                logger.warning(
-                    f"⏱️  Job cap reached ({elapsed/60:.1f}m). "
-                    f"Deferring {remaining} remaining tickers to the next run"
-                )
-                skipped_tickers.extend(all_tickers[idx-1:])
-                break
-            
-            ticker_start = time.time()
-            attempted_count += 1
-            logger.info(f"📈 Processing ticker {idx}/{total_tickers}: {ticker}")
-            
-            try:
-                # Fetch StockTwits sentiment with timeout protection
+        # StockTwits and Reddit are independent hosts: fetch them concurrently per
+        # ticker (ticker time = max(ST, Reddit) instead of ST + Reddit). Two workers,
+        # one request stream per host, so neither host sees a higher request rate.
+        # DB writes (save_metrics) stay on this thread, serialized.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="social-fetch") as fetch_pool:
+            for idx, ticker in enumerate(all_tickers, 1):
+                # Check overall job timeout
+                elapsed = time.time() - start_time
+                if elapsed > MAX_JOB_DURATION:
+                    remaining = total_tickers - idx + 1
+                    logger.warning(
+                        f"⏱️  Job cap reached ({elapsed/60:.1f}m). "
+                        f"Deferring {remaining} remaining tickers to the next run"
+                    )
+                    skipped_tickers.extend(all_tickers[idx-1:])
+                    break
+
+                ticker_start = time.time()
+                attempted_count += 1
+                logger.info(f"📈 Processing ticker {idx}/{total_tickers}: {ticker}")
+
                 try:
-                    stocktwits_data = service.fetch_stocktwits_sentiment(ticker)
-                    if stocktwits_data:
-                        service.save_metrics(
-                            ticker=ticker,
-                            platform='stocktwits',
-                            metrics=stocktwits_data  # Pass the entire dict
-                        )
-                        logger.debug(f"✅ Saved StockTwits data for {ticker}")
-                except Exception as e:
-                    logger.warning(f"⚠️  StockTwits fetch failed for {ticker}: {e}")
-                    stocktwits_data = None
-                
-                # Check per-ticker timeout before Reddit (which is slower)
-                ticker_elapsed = time.time() - ticker_start
-                if ticker_elapsed > MAX_TICKER_DURATION:
-                    logger.warning(f"⏱️  Ticker {ticker} timeout ({ticker_elapsed:.1f}s) - skipping Reddit fetch")
-                    ticker_timeout_tickers.append(ticker)
-                    if stocktwits_data:
-                        success_count += 1
+                    stocktwits_future = fetch_pool.submit(service.fetch_stocktwits_sentiment, ticker)
+
+                    # Reddit's budget: the per-ticker cap minus a 10s buffer. It no longer
+                    # waits for StockTwits, so it gets the whole budget.
+                    remaining_time = MAX_TICKER_DURATION - (time.time() - ticker_start) - 10
+                    reddit_future = None
+                    if remaining_time < 30:  # Need at least 30s for Reddit
+                        logger.warning(f"⏱️  Not enough time for Reddit fetch for {ticker} (only {remaining_time:.1f}s remaining)")
                     else:
-                        no_data_tickers.append(ticker)
-                    continue
-                
-                # Fetch Reddit sentiment with timeout protection
-                # Calculate remaining time for Reddit fetch (leave 10s buffer)
-                remaining_time = MAX_TICKER_DURATION - (time.time() - ticker_start) - 10
-                if remaining_time < 30:  # Need at least 30s for Reddit
-                    logger.warning(f"⏱️  Not enough time for Reddit fetch for {ticker} (only {remaining_time:.1f}s remaining)")
-                    reddit_data = None
-                else:
+                        reddit_future = fetch_pool.submit(
+                            service.fetch_reddit_sentiment, ticker, max_duration=remaining_time
+                        )
+
+                    # StockTwits: collect, then save on this thread
                     try:
-                        reddit_data = service.fetch_reddit_sentiment(ticker, max_duration=remaining_time)
-                        if reddit_data:
-                            error_codes = reddit_data.get("reddit_error_codes") or []
-                            if "429" in error_codes:
-                                reddit_429_count += 1
-                            if "auth_failed" in error_codes:
-                                reddit_auth_fail_count += 1
+                        stocktwits_data = stocktwits_future.result()
+                        if stocktwits_data:
                             service.save_metrics(
                                 ticker=ticker,
-                                platform='reddit',
-                                metrics=reddit_data  # Pass the entire dict
+                                platform='stocktwits',
+                                metrics=stocktwits_data  # Pass the entire dict
                             )
-                            logger.debug(f"✅ Saved Reddit data for {ticker}")
+                            logger.debug(f"✅ Saved StockTwits data for {ticker}")
                     except Exception as e:
-                        logger.warning(f"⚠️  Reddit fetch failed for {ticker}: {e}")
-                        reddit_data = None
-                
-                ticker_duration = time.time() - ticker_start
-                if stocktwits_data or reddit_data:
-                    success_count += 1
-                    logger.info(f"✅ Completed {ticker} in {ticker_duration:.1f}s")
-                else:
-                    no_data_tickers.append(ticker)
-                    logger.warning(f"⚠️  No data saved for {ticker} (completed in {ticker_duration:.1f}s)")
-                
-            except Exception as e:
-                error_tickers.append(ticker)
-                ticker_duration = time.time() - ticker_start
-                logger.warning(f"❌ Failed to process {ticker} after {ticker_duration:.1f}s: {e}")
-                continue
+                        logger.warning(f"⚠️  StockTwits fetch failed for {ticker}: {e}")
+                        stocktwits_data = None
+
+                    # Reddit: collect, then save on this thread
+                    reddit_data = None
+                    if reddit_future is not None:
+                        try:
+                            reddit_data = reddit_future.result()
+                            if reddit_data:
+                                error_codes = reddit_data.get("reddit_error_codes") or []
+                                if "429" in error_codes:
+                                    reddit_429_count += 1
+                                if "auth_failed" in error_codes:
+                                    reddit_auth_fail_count += 1
+                                service.save_metrics(
+                                    ticker=ticker,
+                                    platform='reddit',
+                                    metrics=reddit_data  # Pass the entire dict
+                                )
+                                logger.debug(f"✅ Saved Reddit data for {ticker}")
+                        except Exception as e:
+                            logger.warning(f"⚠️  Reddit fetch failed for {ticker}: {e}")
+                            reddit_data = None
+
+                    ticker_duration = time.time() - ticker_start
+                    if ticker_duration > MAX_TICKER_DURATION:
+                        logger.warning(f"⏱️  Ticker {ticker} exceeded per-ticker cap ({ticker_duration:.1f}s)")
+                        ticker_timeout_tickers.append(ticker)
+                    if stocktwits_data or reddit_data:
+                        success_count += 1
+                        logger.info(f"✅ Completed {ticker} in {ticker_duration:.1f}s")
+                    else:
+                        no_data_tickers.append(ticker)
+                        logger.warning(f"⚠️  No data saved for {ticker} (completed in {ticker_duration:.1f}s)")
+
+                except Exception as e:
+                    error_tickers.append(ticker)
+                    ticker_duration = time.time() - ticker_start
+                    logger.warning(f"❌ Failed to process {ticker} after {ticker_duration:.1f}s: {e}")
+                    continue
         
         # 5. Log completion
         duration_ms = int((time.time() - start_time) * 1000)
