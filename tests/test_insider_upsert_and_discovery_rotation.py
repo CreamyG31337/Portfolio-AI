@@ -89,7 +89,8 @@ def test_discovery_rotation_changes_daily_at_a_fixed_hour() -> None:
     """Same clock time on consecutive days must pick different queries."""
     import scheduler.jobs_opportunity as job
 
-    src = open(job.__file__).read()
+    with open(job.__file__, encoding="utf-8") as fh:
+        src = fh.read()
     assert "datetime.now().hour % len(queries)" not in src
     assert "datetime.now().toordinal() % len(queries)" in src
     picks = {datetime(2026, 11, d, 4, 15).toordinal() % 8 for d in range(1, 9)}
