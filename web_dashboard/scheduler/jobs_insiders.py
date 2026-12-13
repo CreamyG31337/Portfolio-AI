@@ -192,6 +192,43 @@ def _dedupe_insider_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any
     return list(dedupe_by_keys(records, _INSIDER_CONFLICT_COLUMNS))
 
 
+def _insider_dup_key(record: dict[str, Any]) -> tuple:
+    """The key the insider job's duplicate pre-check compares on."""
+    return (
+        record.get('ticker'),
+        record.get('insider_name'),
+        str(record.get('transaction_date') or '')[:10],
+        record.get('type'),
+    )
+
+
+def _existing_insider_trade_keys(supabase_client: Any, records: list[dict[str, Any]]) -> set:
+    """Return the dup keys already stored for the date span covered by ``records``.
+
+    One paged query (``transaction_date`` between the batch's min and max) replaces
+    the old per-row ``maybe_single()`` lookups. Raises on query failure so the
+    caller can fall back to letting the upsert dedupe.
+    """
+    if not records:
+        return set()
+    from supabase_pagination import fetch_all_rows
+
+    dates = [str(r['transaction_date'])[:10] for r in records if r.get('transaction_date')]
+    if not dates:
+        return set()
+    rows = fetch_all_rows(
+        supabase_client,
+        "insider_trades",
+        "id,ticker,insider_name,transaction_date,type",
+        filters=[
+            ("transaction_date", "gte", min(dates)),
+            ("transaction_date", "lte", max(dates)),
+        ],
+        order="id",
+    )
+    return {_insider_dup_key(row) for row in rows}
+
+
 def _upsert_insider_trades(supabase_client: Any, records: List[Dict[str, Any]]) -> tuple[int, int]:
     """Upsert insider trades in chunks; on a failed chunk, retry its rows one at a time.
 
@@ -501,25 +538,6 @@ def fetch_insider_trades_job() -> None:
                     if not disclosure_date:
                         disclosure_date = datetime.combine(transaction_date, datetime.min.time())
 
-                    # Check for duplicate
-                    try:
-                        existing = supabase_client.supabase.table("insider_trades")\
-                            .select("id")\
-                            .eq("ticker", ticker)\
-                            .eq("insider_name", insider_name)\
-                            .eq("transaction_date", transaction_date.isoformat())\
-                            .eq("type", trade_type)\
-                            .maybe_single()\
-                            .execute()
-
-                        if existing and existing.data:
-                            skipped_duplicates += 1
-                            continue
-                    except Exception as dup_check_error:
-                        # Skip duplicate check if it fails - upsert will handle duplicates
-                        logger.debug(f"Duplicate check skipped (will use upsert): {dup_check_error}")
-                        pass
-
                     # Prepare trade record
                     trade_record = {
                         'ticker': ticker,
@@ -541,6 +559,19 @@ def fetch_insider_trades_job() -> None:
                     errors += 1
                     logger.warning(f"Error processing trade: {trade_error}")
                     continue
+
+            # Duplicate pre-check: one paged range query over the batch's date span
+            # instead of one maybe_single() round-trip per trade. Same key as before:
+            # (ticker, insider_name, transaction_date, type).
+            if trades_to_upsert:
+                try:
+                    existing_keys = _existing_insider_trade_keys(supabase_client, trades_to_upsert)
+                    net_new = [r for r in trades_to_upsert if _insider_dup_key(r) not in existing_keys]
+                    skipped_duplicates += len(trades_to_upsert) - len(net_new)
+                    trades_to_upsert = net_new
+                except Exception as dup_check_error:
+                    # Skip duplicate check if it fails - upsert will handle duplicates
+                    logger.debug(f"Duplicate check skipped (will use upsert): {dup_check_error}")
 
             # Batched upsert. The source page repeats a few rows; Postgres rejects an
             # upsert that touches the same conflict key twice, which used to fail the

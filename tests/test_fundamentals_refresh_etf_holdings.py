@@ -71,7 +71,7 @@ class FakeSecuritiesTable:
         self._pending_update_ticker = ticker
         return self
 
-    def upsert(self, payload):
+    def upsert(self, payload, on_conflict=None):
         self._pending_upsert = payload
         return self
 
@@ -84,8 +84,18 @@ class FakeSecuritiesTable:
             self._pending_update = None
             return MagicMock(data=[])
         if self._pending_upsert is not None:
-            self.upserts.append(self._pending_upsert)
-            self._pending_upsert = None
+            payload, self._pending_upsert = self._pending_upsert, None
+            # The job batches securities writes as upsert(list, on_conflict=
+            # "ticker"): a row for an existing ticker is a fundamentals update
+            # (recorded without its ticker key), a new ticker is an insert.
+            rows = payload if isinstance(payload, list) else [payload]
+            for row in rows:
+                if row['ticker'] in self.rows:
+                    self.updates.append(
+                        (row['ticker'], {k: v for k, v in row.items() if k != 'ticker'})
+                    )
+                else:
+                    self.upserts.append(row)
             return MagicMock(data=[])
         return MagicMock(data=[])
 

@@ -15,7 +15,7 @@ import requests
 import json
 import base64
 from datetime import datetime, date, timedelta, time as dt_time, timezone
-from typing import Dict, List, Optional, Tuple, NamedTuple
+from typing import List, Optional, NamedTuple
 from decimal import Decimal
 import pytz
 from dataclasses import dataclass
@@ -88,16 +88,20 @@ def get_fund_type(fund_name: str, client) -> str:
     except Exception as e:
         logger.debug(f"Could not get fund_type from database for {fund_name}: {e}")
     
-    # Fallback to config file
+    return _fund_type_from_config(fund_name)
+
+
+def _fund_type_from_config(fund_name: str) -> str:
+    """Fund type from the fund config file, defaulting to ``'investment'``."""
     try:
         from utils.fund_manager import get_fund_manager
         fund_manager = get_fund_manager()
         config = fund_manager.get_fund_config(fund_name)
         if config and config.get('fund', {}).get('fund_type'):
             return config['fund']['fund_type'].lower()
-    except Exception as e:
+    except Exception:
         pass
-    
+
     # Default fallback
     return 'investment'
 
@@ -129,6 +133,46 @@ def get_fund_dividend_mode(fund_name: str, client, fund_type: Optional[str] = No
     return "cash" if effective_fund_type == "rrsp" else "reinvest"
 
 
+def load_funds_metadata(client) -> dict[str, dict] | None:
+    """Load ``funds`` rows (name, fund_type, dividend_mode) in one query.
+
+    Returns ``None`` if the query fails, so callers fall back to the per-fund
+    lookups (``get_fund_type`` / ``get_fund_dividend_mode``).
+    """
+    try:
+        result = client.supabase.table("funds")\
+            .select("name, fund_type, dividend_mode")\
+            .execute()
+        return {row["name"]: row for row in (result.data or []) if row.get("name")}
+    except Exception as e:
+        logger.debug(f"Could not preload funds metadata: {e}")
+        return None
+
+
+def resolve_fund_settings(
+    fund_name: str, client, funds_meta: dict[str, dict] | None
+) -> tuple[str, str]:
+    """Return ``(fund_type, dividend_mode)`` for a fund.
+
+    Same results as ``get_fund_type`` followed by ``get_fund_dividend_mode``,
+    but read from the preloaded ``funds_meta`` instead of two queries per fund.
+    """
+    if funds_meta is None:
+        fund_type = get_fund_type(fund_name, client)
+        return fund_type, get_fund_dividend_mode(fund_name, client, fund_type)
+
+    row = funds_meta.get(fund_name) or {}
+    if row.get("fund_type"):
+        fund_type = str(row["fund_type"]).lower()
+    else:
+        fund_type = _fund_type_from_config(fund_name)
+
+    mode = str(row.get("dividend_mode") or "").strip().lower()
+    if mode not in {"reinvest", "cash"}:
+        mode = "cash" if fund_type.lower() == "rrsp" else "reinvest"
+    return fund_type, mode
+
+
 def calculate_withholding_tax(gross_amount: Decimal, fund_type: str, ticker: str) -> Decimal:
     """
     Apply Canadian withholding tax rules:
@@ -148,17 +192,30 @@ def calculate_withholding_tax(gross_amount: Decimal, fund_type: str, ticker: str
     return gross_amount * Decimal('0.15')  # Default 15% for TFSA, Investment, Margin, etc.
 
 
-def get_unique_holdings(client) -> List[Tuple[str, str]]:
-    """Get all unique (fund, ticker) pairs from portfolio_positions where shares > 0."""
+# Extra days of position history scanned beyond the pay-date lookback. A holding
+# sold after its ex-date still gets paid on the pay-date, which can trail the
+# ex-date by weeks (occasionally a couple of months), so it must stay in the set.
+HOLDINGS_EX_TO_PAY_BUFFER_DAYS = 120
+
+
+def get_unique_holdings(client, lookback_days: int = 7) -> list[tuple[str, str]]:
+    """Unique (fund, ticker) pairs with shares > 0 in recent portfolio_positions.
+
+    Only snapshots from the last ``lookback_days + HOLDINGS_EX_TO_PAY_BUFFER_DAYS``
+    days are scanned (the full table spans every position ever held).
+    """
     try:
         from supabase_pagination import fetch_all_rows
 
+        cutoff = date.today() - timedelta(
+            days=max(lookback_days, 7) + HOLDINGS_EX_TO_PAY_BUFFER_DAYS
+        )
         # ⚡ Bolt: Replace unbounded execute() with fetch_all_rows to avoid PostgREST 1000-row limit on large portfolios
         rows = fetch_all_rows(
             client,
             "portfolio_positions",
             select="fund, ticker",
-            filters=[("shares", "gt", 0)],
+            filters=[("shares", "gt", 0), ("date", "gte", cutoff.isoformat())],
             order="id",
         )
         
@@ -400,27 +457,60 @@ def calculate_eligible_shares(fund: str, ticker: str, ex_date: date, client) -> 
         return Decimal("0")
 
 
-def get_price_on_date(ticker: str, target_date: date) -> Optional[Decimal]:
-    """Get closing price for ticker on target_date."""
+PRICE_LOOKAHEAD_DAYS = 3  # weekends/holidays: try target_date .. target_date + 3
+
+
+def _first_valid_close_in_window(df, start_day: date, end_day: date) -> Decimal | None:
+    """Earliest strictly-positive, finite close dated within [start_day, end_day]."""
+    import pandas as pd
+
+    if df is None or df.empty or "Close" not in df.columns:
+        return None
+
     try:
-        from market_data.data_fetcher import MarketDataFetcher
-        from market_data.ohlcv_quality import get_last_valid_close
+        idx = pd.to_datetime(df.index)
+        days = [ts.date() for ts in idx]
+    except Exception:
+        days = None
 
-        market_fetcher = MarketDataFetcher()
+    if days is not None:
+        order = sorted(range(len(days)), key=lambda i: days[i])
+        candidates = [i for i in order if start_day <= days[i] <= end_day]
+    else:
+        candidates = list(range(len(df)))
 
-        # Try finding price for up to 3 days (in case of weekends/holidays)
-        for i in range(4):
-            check_date = target_date + timedelta(days=i)
-            start_dt = datetime.combine(check_date, dt_time(0, 0, 0))
-            end_dt = datetime.combine(check_date, dt_time(23, 59, 59, 999999))
+    numeric = pd.to_numeric(df["Close"], errors="coerce")
+    for i in candidates:
+        value = numeric.iloc[i]
+        if pd.notna(value) and value > 0 and value != float("inf"):
+            try:
+                return Decimal(str(df["Close"].iloc[i]))
+            except Exception:
+                continue
+    return None
 
-            result = market_fetcher.fetch_price_data(ticker, start=start_dt, end=end_dt)
 
-            if result and result.df is not None and not result.df.empty:
-                # Last VALID close -- never return a $0 from a bad bar
-                price = get_last_valid_close(result.df)
-                if price is not None:
-                    return price
+def get_price_on_date(
+    ticker: str, target_date: date, market_fetcher=None
+) -> Decimal | None:
+    """Closing price on target_date, or the first trading day within 3 days after.
+
+    One range fetch covers the whole window; pass ``market_fetcher`` to reuse a
+    fetcher across calls.
+    """
+    try:
+        if market_fetcher is None:
+            from market_data.data_fetcher import MarketDataFetcher
+            market_fetcher = MarketDataFetcher()
+
+        end_day = target_date + timedelta(days=PRICE_LOOKAHEAD_DAYS)
+        start_dt = datetime.combine(target_date, dt_time(0, 0, 0))
+        end_dt = datetime.combine(end_day, dt_time(23, 59, 59, 999999))
+
+        result = market_fetcher.fetch_price_data(ticker, start=start_dt, end=end_dt)
+        if result and result.df is not None and not result.df.empty:
+            # Earliest VALID close -- never return a $0 from a bad bar
+            return _first_valid_close_in_window(result.df, target_date, end_day)
 
         return None
     except Exception as e:
@@ -469,7 +559,7 @@ def _credit_cash_dividend(client, fund: str, currency: str, amount: Decimal) -> 
 
 def insert_drip_transaction(
     fund: str, ticker: str, evt: DividendEvent,
-    fund_type: str, dividend_mode: str, client
+    fund_type: str, dividend_mode: str, client, market_fetcher=None
 ) -> bool:
     """Insert DRIP transaction into DB."""
     try:
@@ -487,7 +577,10 @@ def insert_drip_transaction(
             return False
             
         # 3. Get Price & Reinvest
-        drip_price = get_price_on_date(ticker, evt.pay_date)
+        if market_fetcher is not None:
+            drip_price = get_price_on_date(ticker, evt.pay_date, market_fetcher=market_fetcher)
+        else:
+            drip_price = get_price_on_date(ticker, evt.pay_date)
         if not drip_price:
             logger.warning(f"Could not get price for {ticker} on {evt.pay_date}")
             return False
@@ -607,7 +700,7 @@ def process_dividends_job(lookback_days: int = 7) -> None:
         print(f"[{__name__}] Starting dividend processing job (3-Layer Strategy, lookback={lookback_days}d)...", file=sys.stderr, flush=True)
         logger.info(f"Starting dividend processing job (3-Layer Strategy, lookback={lookback_days}d)...")
         
-        holdings = get_unique_holdings(client)
+        holdings = get_unique_holdings(client, lookback_days)
         if not holdings:
             duration_ms = int((time.time()-start_time)*1000)
             try:
@@ -650,15 +743,29 @@ def process_dividends_job(lookback_days: int = 7) -> None:
         today = date.today()
         lookback = today - timedelta(days=lookback_days)
         
+        # Run-local caches: one dividend fetch per ticker, one funds query per run
+        dividend_cache: dict[str, list[DividendEvent]] = {}
+        funds_meta = load_funds_metadata(client)
+        fund_settings: dict[str, tuple[str, str]] = {}
+        market_fetcher = None
+        try:
+            from market_data.data_fetcher import MarketDataFetcher
+            market_fetcher = MarketDataFetcher()
+        except Exception as e:
+            logger.warning(f"Could not create shared MarketDataFetcher: {e}")
+
         for fund, ticker in holdings:
             try:
-                # 1. Fetch Data
-                events = fetch_dividend_data(ticker)
+                # 1. Fetch Data (once per ticker, even when held by several funds)
+                if ticker not in dividend_cache:
+                    dividend_cache[ticker] = fetch_dividend_data(ticker)
+                events = dividend_cache[ticker]
                 if not events:
                     continue
-                    
-                fund_type = get_fund_type(fund, client)
-                dividend_mode = get_fund_dividend_mode(fund, client, fund_type)
+
+                if fund not in fund_settings:
+                    fund_settings[fund] = resolve_fund_settings(fund, client, funds_meta)
+                fund_type, dividend_mode = fund_settings[fund]
                 
                 # 2. Process Events
                 for evt in events:
@@ -679,7 +786,8 @@ def process_dividends_job(lookback_days: int = 7) -> None:
                         evt,
                         fund_type,
                         dividend_mode,
-                        client
+                        client,
+                        market_fetcher=market_fetcher,
                     )
                     if success:
                         stats['processed'] += 1

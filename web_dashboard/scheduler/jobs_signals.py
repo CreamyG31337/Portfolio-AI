@@ -50,6 +50,143 @@ AI_EXPLANATION_SIGNALS = {"BUY", "SELL"}
 AI_EXPLANATION_FEAR_LEVELS = {"HIGH", "EXTREME"}
 AI_EXPLANATION_MAX_PER_RUN = 10
 
+# Batched 6-month OHLCV prefetch for signal_scan_job (one yf.download per batch
+# instead of one request + 0.5 s sleep per ticker).
+_PRICE_BATCH_SIZE = 50
+_PRICE_BATCH_PAUSE_SECONDS = 0.5
+_PRICE_PERIOD = "6mo"
+_CANADIAN_SUFFIXES = ('.TO', '.V', '.CN')
+
+
+def _batch_price_eligible(data_fetcher: Any, ticker: str) -> bool:
+    """True when ``fetch_price_data`` would try the plain Yahoo symbol first.
+
+    Tickers it treats as Canadian without a suffix (CAD in the portfolio
+    currency cache, or a Canadian fundamentals override) try ``.TO``/``.V``
+    first and may get a USD->CAD conversion, so they keep the per-ticker
+    path; batching them under the bare symbol could fetch a different stock.
+    """
+    t = ticker.upper()
+    if t.endswith(_CANADIAN_SUFFIXES):
+        return True
+    currency_cache = getattr(data_fetcher, '_portfolio_currency_cache', None)
+    if isinstance(currency_cache, dict) and currency_cache.get(t) == 'CAD':
+        return False
+    overrides = getattr(data_fetcher, '_fundamentals_overrides', None)
+    if isinstance(overrides, dict):
+        override = overrides.get(t)
+        if isinstance(override, dict):
+            country = str(override.get('country') or '').upper()
+            industry = str(override.get('industry') or '').upper()
+            if country == 'CANADA' or 'CANADIAN' in industry:
+                return False
+    return True
+
+
+def _extract_ticker_frame(raw: Any, symbol: str, single: bool) -> Any:
+    """Pull one symbol's columns out of a ``yf.download`` frame.
+
+    Handles MultiIndex columns (ticker on either level, which also covers a
+    one-symbol download with ``multi_level_index``) and flat single-ticker
+    columns. Rows where every price is NaN (days the symbol did not trade
+    while others in the batch did) are dropped. Returns None when absent.
+    """
+    import pandas as pd
+
+    if raw is None or getattr(raw, 'empty', True):
+        return None
+    cols = raw.columns
+    if isinstance(cols, pd.MultiIndex):
+        sub = None
+        for level in range(cols.nlevels):
+            if symbol in cols.get_level_values(level):
+                sub = raw.xs(symbol, axis=1, level=level)
+                break
+        if sub is None:
+            return None
+    else:
+        if not single:
+            return None
+        sub = raw
+    price_cols = [c for c in ('Open', 'High', 'Low', 'Close') if c in sub.columns]
+    if not price_cols:
+        return None
+    sub = sub.dropna(subset=price_cols, how='all')
+    if sub.empty:
+        return None
+    return sub.copy()
+
+
+def _prefetch_price_frames(
+    data_fetcher: Any,
+    tickers: list[str],
+    batch_size: int = _PRICE_BATCH_SIZE,
+    pause_seconds: float = _PRICE_BATCH_PAUSE_SECONDS,
+) -> dict[str, Any]:
+    """Batch-download 6-month OHLCV for the batch-eligible tickers.
+
+    Uses the same date window (``_weekend_safe_range``), split-adjusted
+    ``auto_adjust=True`` prices (``Ticker.history``'s default) and the same
+    ``_yahoo_ohlcv_frame`` normalization as ``fetch_price_data``'s Yahoo
+    strategy, so ``signal_engine.evaluate`` sees an identically shaped frame.
+    Best-effort: any ticker missing from the result is absent from the
+    returned dict and the caller falls back to ``fetch_price_data``.
+    """
+    frames: dict[str, Any] = {}
+    eligible = [t for t in dict.fromkeys(tickers) if t and _batch_price_eligible(data_fetcher, t)]
+    if not eligible:
+        return frames
+    try:
+        import yfinance as yf
+        from utils.ticker_utils import normalize_ticker_for_yahoo
+        start, end = data_fetcher._weekend_safe_range(_PRICE_PERIOD, None, None)
+    except Exception as e:
+        logger.warning(f"Batch price prefetch unavailable, using per-ticker fetches: {e}")
+        return frames
+
+    yf_logger = logging.getLogger("yfinance")
+    original_level = yf_logger.level
+    yf_logger.setLevel(logging.ERROR)
+    try:
+        for i in range(0, len(eligible), batch_size):
+            if i:
+                time.sleep(pause_seconds)
+            batch = eligible[i:i + batch_size]
+            symbol_map: dict[str, list[str]] = {}
+            for t in batch:
+                symbol_map.setdefault(normalize_ticker_for_yahoo(t), []).append(t)
+            symbols = list(symbol_map)
+            try:
+                raw = yf.download(
+                    symbols,
+                    start=start,
+                    end=end,
+                    group_by="ticker",
+                    auto_adjust=True,
+                    actions=True,
+                    progress=False,
+                    threads=True,
+                )
+            except Exception as e:
+                logger.warning(f"Batch price download failed for {len(symbols)} tickers: {e}")
+                continue
+            for symbol, originals in symbol_map.items():
+                sub = _extract_ticker_frame(raw, symbol, single=len(symbols) == 1)
+                if sub is None:
+                    continue
+                try:
+                    df = data_fetcher._yahoo_ohlcv_frame(sub)
+                except Exception as e:
+                    logger.debug(f"Batch frame for {symbol} unusable, will refetch: {e}")
+                    continue
+                if df is None or df.empty:
+                    continue
+                for n, t in enumerate(originals):
+                    frames[t] = df if n == 0 else df.copy()
+    finally:
+        yf_logger.setLevel(original_level)
+    return frames
+
 
 def _build_global_alert_policy(policies: list[dict[str, Any]]) -> dict[str, Any]:
     """Build conservative global alert policy when watchlist lacks fund scope."""
@@ -227,17 +364,33 @@ def signal_scan_job() -> None:
 
         from web_dashboard.signals.etf_lookthrough_loader import resolve_signal_fundamentals
 
+        # Batch-prefetch 6-month OHLCV; misses fall back to fetch_price_data below
+        prefetched_prices: dict[str, Any] = {}
+        try:
+            prefetched_prices = _prefetch_price_frames(
+                data_fetcher, [t.get('ticker') for t in watchlist if t.get('ticker')]
+            )
+            logger.info(
+                f"Batch price prefetch: {len(prefetched_prices)} tickers served, "
+                f"others fall back to per-ticker fetch"
+            )
+        except Exception as prefetch_err:
+            logger.warning(f"Batch price prefetch failed, using per-ticker fetches: {prefetch_err}")
+
         # Process each ticker
         for ticker_data in watchlist:
             ticker = ticker_data.get('ticker')
             if not ticker:
                 continue
-            
+
             try:
-                # Fetch price data (need 6 months for indicators)
-                price_data = data_fetcher.fetch_price_data(ticker, period="6mo")
-                
-                if price_data.df.empty:
+                # Price data (need 6 months for indicators): batch hit, else per-ticker
+                price_df = prefetched_prices.get(ticker)
+                from_batch = price_df is not None
+                if not from_batch:
+                    price_df = data_fetcher.fetch_price_data(ticker, period="6mo").df
+
+                if price_df.empty:
                     logger.warning(f"No price data for {ticker}")
                     errors += 1
                     continue
@@ -252,7 +405,7 @@ def signal_scan_job() -> None:
                 
                 # Generate signals (pass fundamentals if available)
                 signals = signal_engine.evaluate(
-                    ticker, price_data.df, fundamentals=fundamentals
+                    ticker, price_df, fundamentals=fundamentals
                 )
                 
                 # Store in database
@@ -272,15 +425,10 @@ def signal_scan_job() -> None:
                 )
                 if needs_ai:
                     try:
-                        from web_dashboard.ticker_state import build_ticker_state, summarize_ticker_state
-                        pg_client = None
-                        try:
-                            from postgres_client import PostgresClient
-                            pg_client = PostgresClient()
-                        except Exception:
-                            pass
+                        from web_dashboard.ticker_state import build_ticker_state
+                        # Reuse the scan-wide Research DB client (no per-ticker pool)
                         ticker_state = build_ticker_state(
-                            ticker, supabase_client, postgres_client=pg_client
+                            ticker, supabase_client, postgres_client=lookthrough_pg
                         )
                     except Exception as state_err:
                         logger.debug(f"Could not build ticker state for {ticker}: {state_err}")
@@ -331,8 +479,10 @@ def signal_scan_job() -> None:
                         except Exception as snap_err:
                             logger.debug(f"Failed to queue state snapshot for {ticker}: {snap_err}")
                     
-                    # Small delay to avoid rate limiting
-                    time.sleep(0.5)
+                    # Small delay to avoid rate limiting (per-ticker fetches only;
+                    # batch hits made no request of their own)
+                    if not from_batch:
+                        time.sleep(0.5)
                     
                 except Exception as queue_error:
                     logger.error(f"Error queuing signals for {ticker}: {queue_error}")
@@ -716,6 +866,51 @@ def _flush_symbol_alias_writes(
         logger.warning(f"Could not record ticker symbol aliases: {e}")
 
 
+_SECURITIES_UPSERT_CHUNK = 200
+
+
+def _flush_securities_writes(
+    supabase_client, rows: list[dict[str, Any]]
+) -> set[str]:
+    """Batch-write securities rows (inserts and fundamentals updates).
+
+    Rows are grouped by their exact key set before chunked
+    ``upsert(on_conflict="ticker")``: PostgREST needs every object in one
+    request to have the same keys (PGRST102), and padding missing keys with
+    None would null out columns this run did not touch. With matching keys,
+    ``ON CONFLICT DO UPDATE`` only sets the columns present, which is what
+    the old per-row ``.update(...).eq("ticker", ...)`` did. ``ticker`` is the
+    table's only NOT NULL column without a default, and every row carries it.
+
+    A failing chunk is retried row by row so one bad row cannot sink the rest.
+    Returns the tickers whose write still failed.
+    """
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(tuple(sorted(row.keys())), []).append(row)
+
+    failed: set[str] = set()
+    table = supabase_client.supabase.table
+    for group in groups.values():
+        for i in range(0, len(group), _SECURITIES_UPSERT_CHUNK):
+            chunk = group[i:i + _SECURITIES_UPSERT_CHUNK]
+            try:
+                table("securities").upsert(chunk, on_conflict="ticker").execute()
+                continue
+            except Exception as e:
+                logger.warning(
+                    f"Batch securities upsert failed ({len(chunk)} rows), "
+                    f"retrying row by row: {e}"
+                )
+            for row in chunk:
+                try:
+                    table("securities").upsert([row], on_conflict="ticker").execute()
+                except Exception as e:
+                    failed.add(row['ticker'])
+                    logger.warning(f"Error writing securities row for {row['ticker']}: {e}")
+    return failed
+
+
 def fundamentals_refresh_job() -> None:
     """Backfill / refresh fundamental columns in the securities table.
 
@@ -860,6 +1055,10 @@ def fundamentals_refresh_job() -> None:
         # once after the loop (BRKB -> BRK-B) for the holdings link fixup.
         alias_upserts: list[dict[str, Any]] = []
 
+        # Batched securities writes, flushed once after the loop. Each entry is
+        # (ticker, is_etf, kind, row) with kind 'inserted' or 'updated'.
+        securities_writes: list[tuple[str, bool, str, dict[str, Any]]] = []
+
         def _record_skip(ticker: str, reason: str) -> None:
             prev_row = fetch_skip_rows.get(ticker) or {}
             try:
@@ -947,18 +1146,15 @@ def fundamentals_refresh_job() -> None:
                     if company_name:
                         row['company_name'] = company_name
                     row.update(updates)
-                    supabase_client.supabase.table("securities") \
-                        .upsert(row) \
-                        .execute()
+                    securities_writes.append((ticker, is_etf, 'inserted', row))
                     etf_counts['inserted'] += 1
-                    logger.debug(f"✅ Inserted securities row for ETF holding {ticker}")
+                    logger.debug(f"✅ Queued securities insert for ETF holding {ticker}")
                 elif updates:
-                    supabase_client.supabase.table("securities") \
-                        .update(updates) \
-                        .eq("ticker", ticker) \
-                        .execute()
+                    securities_writes.append(
+                        (ticker, is_etf, 'updated', {'ticker': ticker, **updates})
+                    )
                     counts['updated'] += 1
-                    logger.debug(f"✅ Updated {len(updates)} fundamental fields for {ticker}")
+                    logger.debug(f"✅ Queued {len(updates)} fundamental fields for {ticker}")
                 else:
                     counts['skipped'] += 1
                     logger.debug(f"No fundamental data available from yfinance for {ticker}")
@@ -980,6 +1176,20 @@ def fundamentals_refresh_job() -> None:
                 counts['errors'] += 1
                 logger.warning(f"Error fetching fundamentals for {ticker}: {e}")
                 time.sleep(0.5)
+
+        if securities_writes:
+            failed_writes = _flush_securities_writes(
+                supabase_client, [row for _, _, _, row in securities_writes]
+            )
+            # A failed write counts as an error and does not clear a fetch
+            # skip, as when the per-row write raised inside the loop.
+            for ticker, is_etf, kind, _ in securities_writes:
+                if ticker in failed_writes:
+                    counts = etf_counts if is_etf else wl_counts
+                    counts[kind] -= 1
+                    counts['errors'] += 1
+            if failed_writes:
+                skip_deletes = [t for t in skip_deletes if t not in failed_writes]
 
         if skip_upserts or skip_deletes:
             _flush_fetch_skip_writes(supabase_client, skip_upserts, skip_deletes)

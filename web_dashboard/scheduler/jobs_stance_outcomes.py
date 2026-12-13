@@ -278,13 +278,24 @@ def _fetch_ticker_closes_resolved(
     start: date,
     end: date,
     resolved_symbols: dict[str, str],
+    securities_meta: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch closes for ``ticker``, trying provider symbol aliases before giving up.
 
     Returns an empty list only when every candidate fails, which the caller reports
     as an unpriced ticker rather than silently folding into a skip count.
+
+    ``securities_meta`` is the batch already returned by ``load_securities_meta``
+    (keyed by UPPER(ticker)). When it is given, the cached ``price_symbol`` is read
+    from it instead of issuing one ``securities`` query per ticker; a ticker missing
+    from it has no row, which is the same as no cached symbol. When it is ``None``
+    the per-ticker lookup is used.
     """
-    cached = _load_cached_price_symbol(postgres, ticker)
+    if securities_meta is not None:
+        value = (securities_meta.get(ticker.upper()) or {}).get("price_symbol")
+        cached = str(value) if value else None
+    else:
+        cached = _load_cached_price_symbol(postgres, ticker)
     candidates = ([cached] if cached else []) + candidate_price_symbols(ticker)
     for symbol in dict.fromkeys(c for c in candidates if c):
         rows = _fetch_ticker_closes_yfinance(symbol, start, end)
@@ -539,6 +550,9 @@ def _run_stance_outcomes_job() -> None:
                             min_date - timedelta(days=7),
                             max_date,
                             resolved_symbols,
+                            # An empty dict can mean the batch lookup failed, so
+                            # only trust it when it returned rows.
+                            securities_meta=sec_meta or None,
                         )
                     bench_symbol, bench_rows = _benchmark_for(ticker)
                     result = score_stance_row(

@@ -31,7 +31,17 @@ DEFAULT_USER_AGENT = "LLM-Micro-Cap-Trading-Bot AdminContact@example.com"
 # call site (POC, CIK map, submissions poll) shares the SAME budget.
 _REQUESTS_PER_SEC = 9.0
 _rate_limit_lock = threading.Lock()
+# Monotonic time of the next free request slot. Each caller reserves its slot
+# while holding the lock, so threads that sleep concurrently wake up spaced
+# 1/_REQUESTS_PER_SEC apart instead of bursting together.
+_next_request_time = 0.0
+# Kept for back-compat with anything that inspects it: the start time of the
+# most recently reserved slot.
 _last_request_time = 0.0
+
+# One keep-alive session reused for every SEC call (TCP/TLS reuse).
+_session: requests.Session | None = None
+_session_lock = threading.Lock()
 
 # Retry on transient server / rate-limit errors.
 RETRYABLE_STATUS = (429, 502, 503)
@@ -40,16 +50,30 @@ SEC_FETCH_BACKOFF_BASE = float(os.getenv("SEC_FETCH_BACKOFF_BASE", "2.0"))
 
 
 def rate_limit_wait() -> None:
-    """Block until another SEC request may start (thread-safe, ~9 req/s)."""
-    global _last_request_time
+    """Block until another SEC request may start (thread-safe, ~9 req/s).
+
+    The slot is reserved under the lock and the sleep happens outside it, so
+    concurrent callers are spaced strictly by ``1/_REQUESTS_PER_SEC``.
+    """
+    global _next_request_time, _last_request_time
     with _rate_limit_lock:
         now = time.monotonic()
-        wait = (_last_request_time + (1.0 / _REQUESTS_PER_SEC)) - now
-        if wait > 0:
-            _rate_limit_lock.release()
-            time.sleep(wait)
-            _rate_limit_lock.acquire()
-        _last_request_time = time.monotonic()
+        scheduled = max(now, _next_request_time)
+        _next_request_time = scheduled + (1.0 / _REQUESTS_PER_SEC)
+        _last_request_time = scheduled
+        wait = scheduled - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _get_session() -> requests.Session:
+    """Return the shared keep-alive ``requests.Session`` (created lazily)."""
+    global _session
+    if _session is None:
+        with _session_lock:
+            if _session is None:
+                _session = requests.Session()
+    return _session
 
 
 def headers() -> Dict[str, str]:
@@ -68,7 +92,7 @@ def fetch_url(url: str, *, timeout: int = 60) -> Optional[str]:
     for attempt in range(SEC_FETCH_MAX_RETRIES + 1):
         rate_limit_wait()
         try:
-            r = requests.get(url, headers=headers(), timeout=timeout)
+            r = _get_session().get(url, headers=headers(), timeout=timeout)
             if r.status_code in RETRYABLE_STATUS and attempt < SEC_FETCH_MAX_RETRIES:
                 backoff = min(SEC_FETCH_BACKOFF_BASE ** attempt, 60.0)
                 logger.warning(
