@@ -69,7 +69,8 @@
             "base_url_env": "OLLAMA_BASE_URL_AMD",
             "no_fallback": true,
             "think": false,
-            "desc": "IBM Granite 4.1 8B (Q8) summarization/analysis workhorse on the AMD Ollama host. Replaces granite3.3:8b: self-benchmarked 88.0% vs 76.8% (GSM8K+MMLU, 2026-06) at ~38 tok/s. think:false (no reasoning tokens for summaries). Primary: OLLAMA_BASE_URL_AMD (else OLLAMA_BASE_URL). No failover host. ctx 24576 MEASURED 2026-08-31: 13.06 GB resident on the 16 GB RX 6800, leaving room for bge-m3. Was 39000, which measured 15.47 GB and starved bge-m3 down to 16% GPU (embeddings ran on CPU). The old 'hybrid-Mamba => low KV growth' note was wrong: KV+state costs ~157 KB/token here."
+            "streaming_timeout": 300,
+            "desc": "streaming_timeout 300 (2026-12-15): also bounds the wait for the first token; the 120 s default timed out ticker prompts on the one-slot AMD host. IBM Granite 4.1 8B (Q8) summarization/analysis workhorse on the AMD Ollama host. Replaces granite3.3:8b: self-benchmarked 88.0% vs 76.8% (GSM8K+MMLU, 2026-06) at ~38 tok/s. think:false (no reasoning tokens for summaries). Primary: OLLAMA_BASE_URL_AMD (else OLLAMA_BASE_URL). No failover host. ctx 24576 MEASURED 2026-08-31: 13.06 GB resident on the 16 GB RX 6800, leaving room for bge-m3. Was 39000, which measured 15.47 GB and starved bge-m3 down to 16% GPU (embeddings ran on CPU). The old 'hybrid-Mamba => low KV growth' note was wrong: KV+state costs ~157 KB/token here."
         },
         "qwen3.8-27b-mtp": {
             "num_ctx": 32768,

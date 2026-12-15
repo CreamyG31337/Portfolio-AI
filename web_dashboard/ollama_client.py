@@ -444,8 +444,15 @@ class OllamaClient:
         
         # Create session with retry strategy
         self.session = requests.Session()
+        # read=0: never re-send a request whose response was slow to start. Inference
+        # POSTs are not idempotent in cost: the host (one slot) keeps working on the
+        # abandoned request, so a re-POST queues behind it and times out too. On the AMD
+        # host that turned one 120 s stall into 4 x 2m0s = ~485 s per granite attempt
+        # (2026-12-14). A read timeout now surfaces at once and the model chain moves on.
+        # Connect errors and 429/5xx statuses are still retried.
         retry_strategy = Retry(
             total=3,
+            read=0,
             backoff_factor=0.3,
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods=["POST", "GET"]
@@ -789,6 +796,24 @@ class OllamaClient:
                 pass
             _release_ollama_response_slot(response)
 
+    def _post_timeout(self, model: str, stream: bool) -> Tuple[float, float]:
+        """``(connect, read)`` timeout for an inference POST.
+
+        For a streamed request the read timeout is mostly the wait for the *first* byte
+        (prompt processing, or queueing behind another request on a one-slot host); the
+        idle watchdog covers the gaps after that. A model's ``streaming_timeout`` setting
+        already says how long it may go quiet, so it also bounds that first wait, never
+        below the client default.
+        """
+        connect = float(self.timeout)
+        if not stream:
+            return connect, float(self.timeout)
+        try:
+            configured = float(self.get_model_settings(model).get("streaming_timeout") or 0)
+        except (TypeError, ValueError):
+            configured = 0.0
+        return connect, max(float(self.timeout), configured)
+
     def _post_ollama(
         self,
         model: str,
@@ -837,7 +862,9 @@ class OllamaClient:
                     acquired = True
                 if idx > 0:
                     logger.info("[Ollama] Retrying POST %s on fallback %s (model=%s)", path, base, model)
-                r = self.session.post(url, json=payload, stream=stream, timeout=self.timeout)
+                r = self.session.post(
+                    url, json=payload, stream=stream, timeout=self._post_timeout(model, stream)
+                )
                 if stream and acquired and sem is not None:
                     setattr(r, "_ollama_slot_pair", (sem, True))
                     acquired = False
