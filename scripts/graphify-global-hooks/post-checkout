@@ -1,0 +1,59 @@
+#!/bin/sh
+# Global graphify auto-rebuild on branch switch (machine-neutral).
+# Companion to the global post-commit hook; see that file for the design notes.
+
+# post-checkout args: <prev-head> <new-head> <branch-flag>
+_prev=$1
+_new=$2
+_branch_switch=$3
+
+# --- chain to the repo-local hook, if any -----------------------------------
+_common=$(git rev-parse --git-common-dir 2>/dev/null)
+if [ -n "$_common" ] && [ -x "$_common/hooks/post-checkout" ]; then
+    "$_common/hooks/post-checkout" "$@" || true
+fi
+
+# Only on branch switches, not file checkouts.
+[ "$_branch_switch" = "1" ] || exit 0
+
+command -v graphify >/dev/null 2>&1 || exit 0
+
+_top=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -z "$_top" ] && exit 0
+
+case "$_top" in
+    */Projects|*/projects) exit 0 ;;
+esac
+[ -f "$_top/.graphify-skip" ] && exit 0
+
+# Only rebuild if a graph already exists (don't trigger a first full build just
+# from switching into a repo).
+[ -d "$_top/graphify-out" ] || exit 0
+
+_gitdir=$(git rev-parse --git-dir 2>/dev/null)
+_abs_gitdir=$(cd "$_gitdir" 2>/dev/null && pwd)
+_abs_common=$(cd "$_common" 2>/dev/null && pwd)
+[ -n "$_abs_common" ] && [ "$_abs_gitdir" != "$_abs_common" ] && exit 0
+
+[ -d "$_gitdir/rebase-merge" ] && exit 0
+[ -d "$_gitdir/rebase-apply" ] && exit 0
+[ -f "$_gitdir/MERGE_HEAD" ] && exit 0
+[ -f "$_gitdir/CHERRY_PICK_HEAD" ] && exit 0
+
+[ "${GRAPHIFY_SKIP_HOOK:-0}" = "1" ] && exit 0
+
+export PYTHONHASHSEED=0
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) export GRAPHIFY_MAX_WORKERS="${GRAPHIFY_MAX_WORKERS:-1}" ;;
+esac
+
+_log="${HOME}/.cache/graphify-rebuild.log"
+mkdir -p "$(dirname "$_log")" 2>/dev/null
+echo "[graphify global hook] $(date '+%Y-%m-%d %H:%M:%S') branch-switch rebuild: $_top" >> "$_log"
+
+(
+    cd "$_top" || exit 0
+    nohup graphify update . >> "$_log" 2>&1 &
+) >/dev/null 2>&1
+
+exit 0

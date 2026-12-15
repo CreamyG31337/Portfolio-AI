@@ -1,0 +1,63 @@
+#!/bin/sh
+# Global graphify auto-rebuild (machine-neutral; resolves `graphify` via PATH).
+# Installed by setup-graphify.ps1 as git's global core.hooksPath.
+#
+# Because a global core.hooksPath shadows each repo's own .git/hooks, this
+# script chains to the repo-local hook first, then launches a detached graph
+# rebuild. Repos that set their OWN core.hooksPath (e.g. the trading-bot repo's
+# .githooks) never reach this file and keep their own behavior.
+
+# --- chain to the repo-local hook, if any -----------------------------------
+# (global hooksPath suppresses .git/hooks/*, so run it ourselves)
+_common=$(git rev-parse --git-common-dir 2>/dev/null)
+if [ -n "$_common" ] && [ -x "$_common/hooks/post-commit" ]; then
+    "$_common/hooks/post-commit" "$@" || true
+fi
+
+# --- decide whether to build -------------------------------------------------
+command -v graphify >/dev/null 2>&1 || exit 0   # graphify not installed: no-op
+
+_top=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -z "$_top" ] && exit 0
+
+# Skip the shared-workspace monorepo root (indexing the whole tree is huge and
+# overlaps every sub-project's own graph), and any repo opting out explicitly.
+case "$_top" in
+    */Projects|*/projects) exit 0 ;;
+esac
+[ -f "$_top/.graphify-skip" ] && exit 0
+
+# Skip linked worktrees (the main checkout owns the graph).
+_gitdir=$(git rev-parse --git-dir 2>/dev/null)
+_abs_gitdir=$(cd "$_gitdir" 2>/dev/null && pwd)
+_abs_common=$(cd "$_common" 2>/dev/null && pwd)
+[ -n "$_abs_common" ] && [ "$_abs_gitdir" != "$_abs_common" ] && exit 0
+
+# Skip mid-rebase/merge/cherry-pick so `--continue` isn't blocked.
+[ -d "$_gitdir/rebase-merge" ] && exit 0
+[ -d "$_gitdir/rebase-apply" ] && exit 0
+[ -f "$_gitdir/MERGE_HEAD" ] && exit 0
+[ -f "$_gitdir/CHERRY_PICK_HEAD" ] && exit 0
+
+[ "${GRAPHIFY_SKIP_HOOK:-0}" = "1" ] && exit 0
+
+# --- launch detached rebuild -------------------------------------------------
+# Windows: pin hash seed for reproducible clustering and keep workers serial
+# (Git-for-Windows pipe handles from GUI clients are fragile under parallelism).
+export PYTHONHASHSEED=0
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) export GRAPHIFY_MAX_WORKERS="${GRAPHIFY_MAX_WORKERS:-1}" ;;
+esac
+
+_log="${HOME}/.cache/graphify-rebuild.log"
+mkdir -p "$(dirname "$_log")" 2>/dev/null
+echo "[graphify global hook] $(date '+%Y-%m-%d %H:%M:%S') rebuild: $_top" >> "$_log"
+
+# Detach so `git commit` returns immediately. nohup + & keeps it alive after the
+# hook shell exits; graphify's own flock prevents overlapping rebuilds.
+(
+    cd "$_top" || exit 0
+    nohup graphify update . >> "$_log" 2>&1 &
+) >/dev/null 2>&1
+
+exit 0
