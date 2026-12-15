@@ -1,0 +1,5 @@
+data/
+results/
+judge_log.csv
+__pycache__/
+strategies/
