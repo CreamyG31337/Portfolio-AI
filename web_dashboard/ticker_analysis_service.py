@@ -1215,7 +1215,7 @@ class TickerAnalysisService:
             model = self._resolve_analysis_model(model_override)
             system_prompt = "You are a financial analyst. Return ONLY valid JSON with the exact fields specified."
 
-            from falsifiable_proposal import response_has_proposal
+            from falsifiable_proposal import proposal_rejection_reason, response_has_proposal
 
             def _ticker_analysis_ok(raw: str) -> bool:
                 return response_has_proposal(raw, extract_json)
@@ -1229,6 +1229,7 @@ class TickerAnalysisService:
                 json_mode=True,
                 temperature=0.1,
                 response_ok=_ticker_analysis_ok,
+                rejection_reason=lambda raw: proposal_rejection_reason(raw, extract_json),
                 function_name="ticker_analysis",
                 audit_extra={
                     "tickers_extracted": [ticker_upper],

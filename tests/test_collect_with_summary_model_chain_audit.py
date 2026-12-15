@@ -272,3 +272,81 @@ def test_chain_audit_records_response_ok_rejection_as_failure(monkeypatch):
     assert row["success"] is False
     assert "response not acceptable" in (row["error"] or "")
     assert row["provider"] == "ollama"
+    # Generic reason when no rejection_reason hook is given, plus the body's tail.
+    assert row["error"] == "response not acceptable: response_ok rejected"
+    assert row["rejected_output_tail"] == "plain text not json"
+    assert row["output_chars"] == len("plain text not json")
+
+
+def test_chain_audit_records_proposal_rejection_reason(monkeypatch):
+    """A falsifiable-proposal rejection records *which* field failed, then falls through."""
+    from falsifiable_proposal import proposal_rejection_reason, response_has_proposal
+    from ticker_analysis_service import extract_json
+
+    monkeypatch.setattr(
+        ollama_client, "_get_summary_model_chain", lambda req: ["qwen3.8-27b-mtp", "glm-5.4"]
+    )
+    captured = _make_audit_recorder(monkeypatch)
+    good = (
+        '{"falsifiable_proposal": {"hypothesis": "SMH beats SPY over 30 days",'
+        ' "mechanism": "valuation gap closes vs peers",'
+        ' "mechanism_category": "valuation_mean_reversion",'
+        ' "expected_direction": "bullish", "horizon_days": 30,'
+        ' "falsification_criteria": ["closes below $200"],'
+        ' "expected_failure_modes": ["broad selloff"]}}'
+    )
+    bad = good.replace('"horizon_days": 30', '"horizon_days": 14')
+    fake = _FakeOllama([[bad], [good]])
+
+    body, model = ollama_client.collect_with_summary_model_chain(
+        fake,
+        prompt="prompt",
+        requested_model="qwen3.8-27b-mtp",
+        stream=False,
+        function_name="ticker_analysis",
+        audit_extra={"tickers_extracted": ["SMH"]},
+        response_ok=lambda raw: response_has_proposal(raw, extract_json),
+        rejection_reason=lambda raw: proposal_rejection_reason(raw, extract_json),
+    )
+
+    assert body == good
+    assert model == "glm-5.4"
+    assert [r["success"] for r in captured] == [False, True]
+    rejected = captured[0]
+    assert rejected["error"] == "response not acceptable: horizon_days must be 7, 30, or 90"
+    assert rejected["rejected_output_tail"] == bad
+    assert rejected["tickers_extracted"] == ["SMH"]
+    # The rejected attempt's extras must not leak into the successful row.
+    assert "rejected_output_tail" not in captured[1]
+
+
+def test_chain_rejection_reason_never_breaks_the_chain(monkeypatch):
+    """A rejection_reason hook that raises still yields a reason, not an exception."""
+    monkeypatch.setattr(
+        ollama_client, "_get_summary_model_chain", lambda req: ["granite3.3:8b"]
+    )
+    captured = _make_audit_recorder(monkeypatch)
+
+    def _boom(raw: str) -> str:
+        raise ValueError("bad hook")
+
+    body, _ = ollama_client.collect_with_summary_model_chain(
+        _FakeOllama([["nope"]]),
+        prompt="prompt",
+        stream=False,
+        function_name="ticker_analysis",
+        response_ok=lambda raw: False,
+        rejection_reason=_boom,
+    )
+
+    assert body is None
+    assert "rejection_reason raised ValueError" in captured[0]["error"]
+
+
+def test_proposal_rejection_reason_cases():
+    from falsifiable_proposal import proposal_rejection_reason
+    from ticker_analysis_service import extract_json
+
+    assert proposal_rejection_reason("", extract_json) == "empty response"
+    assert proposal_rejection_reason("no json here", extract_json) == "no JSON object found"
+    assert proposal_rejection_reason('{"x": 1}', extract_json) == "hypothesis missing or too short"

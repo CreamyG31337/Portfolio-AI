@@ -1098,7 +1098,7 @@ def analyze_session(
         # Call AI with session prompt
         system_prompt = "You are a financial ethics analyzer. Return ONLY valid JSON with the exact fields specified."
 
-        from falsifiable_proposal import response_has_proposal
+        from falsifiable_proposal import proposal_rejection_reason, response_has_proposal
 
         def _congress_ok(raw: str) -> bool:
             return response_has_proposal(raw, extract_json)
@@ -1111,6 +1111,7 @@ def analyze_session(
             system_prompt=system_prompt,
             temperature=0.1,
             response_ok=_congress_ok,
+            rejection_reason=lambda raw: proposal_rejection_reason(raw, extract_json),
             function_name="analyze_congress_trades",
             audit_extra={"politician": politician_name, "trade_count": trade_count},
         )

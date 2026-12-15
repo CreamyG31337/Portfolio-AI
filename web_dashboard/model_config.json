@@ -186,7 +186,8 @@
             "num_ctx": 8192,
             "num_predict": 512,
             "temperature": 0.1,
-            "desc": "Long-context embedding model for semantic search and RAG",
+            "no_fallback": true,
+            "desc": "Long-context embedding model for semantic search and RAG. no_fallback: without it, _resolve_urls fails over to OLLAMA_BASE_URL_2, which since 2026-12-05 is llama-server on the laptop; it has no /api/embed and no bge-m3, so every failover was a 404 (~58/day in the 2026-12-13 audit).",
             "hidden": true
         },
         "glm-4.7": {

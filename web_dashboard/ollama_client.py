@@ -3108,6 +3108,29 @@ def _maybe_log_chain_audit(
         logger.debug("Failed to write summary-chain audit entry: %s", exc)
 
 
+# Enough of a rejected body to see how it went wrong (truncated JSON, a bad enum value
+# near the end, prose instead of JSON) without bloating the daily audit JSONL.
+_REJECTED_OUTPUT_TAIL_CHARS = 1500
+
+
+def _chain_rejection_reason(
+    body: str, rejection_reason: Optional[Callable[[str], str]]
+) -> str:
+    """Best available explanation for why the chain rejected ``body``."""
+    if not (body or "").strip():
+        return "empty response"
+    if _looks_like_query_ollama_user_facing_error(body):
+        return "error text instead of a response"
+    if rejection_reason is not None:
+        try:
+            why = rejection_reason(body)
+        except Exception as exc:  # a diagnostic must never break the chain
+            return f"response_ok rejected (rejection_reason raised {type(exc).__name__})"
+        if why:
+            return why
+    return "response_ok rejected"
+
+
 def collect_with_summary_model_chain(
     ollama: OllamaClient,
     *,
@@ -3126,12 +3149,18 @@ def collect_with_summary_model_chain(
     audit_extra: Optional[Dict[str, Any]] = None,
     extract_audit_fields: Optional[Callable[[str], Dict[str, Any]]] = None,
     model_chain_override: Optional[Sequence[str]] = None,
+    rejection_reason: Optional[Callable[[str], str]] = None,
 ) -> Tuple[Optional[str], str]:
     """Run :meth:`OllamaClient.query_ollama` across the summarization model chain until success.
 
     Uses :func:`_get_summary_model_chain` (primary + configured fallbacks, including GLM when listed).
     On each candidate, tries the next model when the body is empty, matches
     :func:`_looks_like_query_ollama_user_facing_error`, or ``response_ok`` returns False.
+
+    A rejected attempt is logged and audited with its reason (``rejection_reason(body)``
+    when given, else a generic one) and the tail of the rejected body. Before this,
+    rejected output was discarded unseen, so a model that kept failing a validator
+    (and burning a full generation each time) could not be diagnosed.
 
     AI Audit integration:
         Pass ``function_name`` (e.g. ``"ticker_analysis"``, ``"ticker_meta_analysis"``,
@@ -3243,13 +3272,20 @@ def collect_with_summary_model_chain(
             )
             return full, candidate
 
-        audit_error = "response not acceptable (response_ok rejected)"
+        reason = _chain_rejection_reason(full, rejection_reason)
+        audit_error = f"response not acceptable: {reason}"
         logger.warning(
-            "collect_with_summary_model_chain: response not acceptable for model=%s (%s/%s)",
+            "collect_with_summary_model_chain: response not acceptable for model=%s (%s/%s): "
+            "%s (%d chars)",
             candidate,
             idx,
             len(chain),
+            reason,
+            len(full or ""),
         )
+        rejected_extra: Dict[str, Any] = dict(audit_extra or {})
+        rejected_extra["output_chars"] = len(full or "")
+        rejected_extra["rejected_output_tail"] = (full or "")[-_REJECTED_OUTPUT_TAIL_CHARS:]
         _maybe_log_chain_audit(
             function_name=function_name,
             model=candidate,
@@ -3258,7 +3294,7 @@ def collect_with_summary_model_chain(
             duration_ms=int((time.time() - attempt_started_at) * 1000),
             success=False,
             error=audit_error,
-            audit_extra=audit_extra,
+            audit_extra=rejected_extra,
             extract_audit_fields=extract_audit_fields,
         )
 

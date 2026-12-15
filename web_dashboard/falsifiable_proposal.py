@@ -194,7 +194,19 @@ def response_has_proposal(raw: str, extract_json_fn: Any) -> bool:
     The single implementation behind ticker analysis, meta analysis and the
     congress batch, which each previously carried a byte-identical private copy.
     """
+    return not proposal_rejection_reason(raw, extract_json_fn)
+
+
+def proposal_rejection_reason(raw: str, extract_json_fn: Any) -> str:
+    """Why ``response_has_proposal`` rejects ``raw``; empty string when it accepts.
+
+    ``rejection_reason`` hook for collect_with_summary_model_chain, so a rejected
+    attempt records *what* was wrong instead of a bare "not acceptable".
+    """
+    if not (raw or "").strip():
+        return "empty response"
     parsed = extract_json_fn(raw or "")
     if not isinstance(parsed, dict):
-        return False
-    return has_valid_falsifiable_proposal(parsed)
+        return "no JSON object found"
+    _, why = validate_falsifiable_proposal(parsed)
+    return why

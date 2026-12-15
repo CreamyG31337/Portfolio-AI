@@ -953,7 +953,7 @@ class TickerMetaAnalysisService:
             "Do not add keys other than those specified (including falsifiable_proposal)."
         )
 
-        from falsifiable_proposal import response_has_proposal
+        from falsifiable_proposal import proposal_rejection_reason, response_has_proposal
 
         def _meta_response_ok(raw: str) -> bool:
             return response_has_proposal(raw, extract_json)
@@ -967,6 +967,7 @@ class TickerMetaAnalysisService:
             json_mode=True,
             temperature=0.15,
             response_ok=_meta_response_ok,
+            rejection_reason=lambda raw: proposal_rejection_reason(raw, extract_json),
             function_name="ticker_meta_analysis",
             audit_extra={"tickers_extracted": [ticker_u]},
             extract_audit_fields=_extract_ticker_meta_audit_fields,
