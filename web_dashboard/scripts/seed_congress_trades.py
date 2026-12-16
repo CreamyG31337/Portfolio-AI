@@ -570,6 +570,7 @@ def extract_trade_data_from_html(
     reference_date: Optional[date] = None,
     calibration: Optional[DateCalibration] = None,
     now_utc: Optional[datetime] = None,
+    allow_flight_fallback: bool = True,
 ) -> List[Dict[str, Any]]:
     """Extract trade data from HTML table (primary) or Next.js flight scripts (fallback)."""
     soup = BeautifulSoup(html, 'html.parser')
@@ -595,7 +596,10 @@ def extract_trade_data_from_html(
     if table_trades:
         return table_trades
 
-    # Fallback: Next.js __next_f.push flight payload (with $<id> reference resolution)
+    if not allow_flight_fallback:
+        return []
+
+    # Fallback (page 1 / unit tests only): Next.js __next_f.push flight payload
     flight_trades = _extract_trades_from_flight(soup)
     if flight_trades:
         logger.info(
@@ -604,6 +608,9 @@ def extract_trade_data_from_html(
     else:
         logger.warning("No HTML trade table or Next.js data scripts found")
     return flight_trades
+
+
+_DEFAULT_EXTRACT_TRADE_DATA = extract_trade_data_from_html
 
 
 def extract_trades_from_table(
@@ -1376,10 +1383,63 @@ BLOCKED_PAGE_BACKOFF_S = (60, 180, 600)
 CUTOFF_STOP_CONSECUTIVE_PAGES = 3
 # Hard stop when months_back is set: stop after N consecutive pages with zero in-window trades.
 NO_IN_WINDOW_STOP_CONSECUTIVE_PAGES = 25
+# Sub-page size used to recover a top-level page that capitoltrades served without its table.
+SUBPAGE_RECOVERY_SIZE = 25
+# Stop loudly if N consecutive top-level pages arrive without a trade table.
+TABLELESS_STOP_CONSECUTIVE_PAGES = 3
 
 
 class ParserBrokenError(RuntimeError):
     """Raised when a page yields >=5 trades and >50% fail to map."""
+
+
+def is_non_equity_trade(trade_data: Dict[str, Any]) -> bool:
+    """True when a parsed trade row has an issuer dict but no resolvable US equity ticker
+    (e.g. US Treasury bills/notes, municipal bonds, N/A ticker)."""
+    if not isinstance(trade_data, dict):
+        return False
+    issuer = trade_data.get('issuer')
+    if not isinstance(issuer, dict) or not issuer:
+        return False
+    if not (issuer.get('issuerName') or issuer.get('issuerTicker') or issuer.get('ticker')):
+        return False
+    return clean_ticker(issuer) is None
+
+
+def is_tableless_page(html: Optional[str]) -> bool:
+    """True when ``html`` is a rendered HTML page that contains no ``/trades/`` table rows."""
+    if not html:
+        return False
+    lower = html.lower()
+    return ("<html" in lower or "<body" in lower) and "/trades/" not in html
+
+
+def subpage_range_for_page(
+    page: int,
+    page_size: int,
+    sub_size: int = SUBPAGE_RECOVERY_SIZE,
+) -> List[int]:
+    """Return the 1-based ``sub_size`` page numbers covering top-level ``page`` of ``page_size``."""
+    start_sub = ((page - 1) * page_size) // sub_size + 1
+    end_sub = max(start_sub, (page * page_size) // sub_size)
+    return list(range(start_sub, end_sub + 1))
+
+
+def _extract_page_trades(
+    html: str,
+    calibration: Optional[DateCalibration],
+    allow_flight_fallback: bool,
+) -> List[Dict[str, Any]]:
+    """Invoke ``extract_trade_data_from_html`` while staying compatible with test monkeypatches."""
+    if extract_trade_data_from_html is _DEFAULT_EXTRACT_TRADE_DATA:
+        return extract_trade_data_from_html(
+            html,
+            calibration=calibration,
+            allow_flight_fallback=allow_flight_fallback,
+        )
+    if calibration is not None:
+        return extract_trade_data_from_html(html, calibration=calibration)
+    return extract_trade_data_from_html(html)
 
 
 def check_page_mapping_health(page: int, extracted_count: int, unmapped_count: int) -> None:
@@ -1474,19 +1534,28 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     blocked_retries = 0
     old_pages_in_a_row = 0
     no_in_window_pages_in_a_row = 0
+    tableless_pages_in_a_row = 0
     seen_tx_ids: set = set()
     date_calibration: Optional[DateCalibration] = None
     incomplete_reason: Optional[str] = None
     pages_processed = 0
+    pages_skipped = 0
     total_extracted = 0
     total_mapped = 0
     total_added = 0
     total_skipped = 0
+    total_skipped_non_equity = 0
     total_skipped_unmapped = 0
     total_skipped_no_politician = 0
     unmatched_politicians: List[str] = []
     unmatched_politicians_seen = set()
     total_errors = 0
+
+    def _fetch_html(target_url: str) -> Optional[str]:
+        fetched = fetch_page_via_flaresolverr(target_url) if flaresolverr_available else None
+        if not fetched:
+            fetched = fetch_page_direct(target_url)
+        return fetched
     
     while True:
         try:
@@ -1496,12 +1565,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             url = f"{BASE_URL}?pageSize={page_size}&page={page}"
             
             # Fetch page content
-            html = None
-            if flaresolverr_available:
-                html = fetch_page_via_flaresolverr(url)
-            
-            if not html:
-                html = fetch_page_direct(url)
+            html = _fetch_html(url)
             
             if not page_has_next_data(html):
                 # Failed fetch, 429, or a Cloudflare/error shell -- never "end of data".
@@ -1523,11 +1587,86 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             if date_calibration is None and "/trades/" in (html or ""):
                 date_calibration = calibrate_table_dates(html)
 
-            # Extract trade data
-            if date_calibration is not None:
-                trades = extract_trade_data_from_html(html, calibration=date_calibration)
-            else:
-                trades = extract_trade_data_from_html(html)
+            # Extract trade data (never use flight widget fallback on page > 1)
+            allow_flight_fb = (page == 1)
+            trades = _extract_page_trades(html, date_calibration, allow_flight_fallback=allow_flight_fb)
+
+            # A table-less page (not a block shell) is a bad page, not end-of-data.
+            # Retry once, then recover its range via pageSize=25 sub-pages.
+            if not trades and is_tableless_page(html):
+                logger.info(
+                    "Page %d: no trade table found (not a block shell); retrying once...",
+                    page,
+                )
+                retry_html = _fetch_html(url)
+                if page_has_next_data(retry_html) and "/trades/" in (retry_html or ""):
+                    if date_calibration is None:
+                        date_calibration = calibrate_table_dates(retry_html)
+                    trades = _extract_page_trades(
+                        retry_html, date_calibration, allow_flight_fallback=False
+                    )
+
+                if trades:
+                    tableless_pages_in_a_row = 0
+                else:
+                    tableless_pages_in_a_row += 1
+                    if tableless_pages_in_a_row >= TABLELESS_STOP_CONSECUTIVE_PAGES:
+                        raise ParserBrokenError(
+                            f"parser broken: {tableless_pages_in_a_row} consecutive pages "
+                            f"without trade table (ending at page {page})"
+                        )
+                    sub_pages = subpage_range_for_page(page, page_size, SUBPAGE_RECOVERY_SIZE)
+                    logger.warning(
+                        "Page %d: still no table after retry; recovering with %d-row sub-pages %s",
+                        page,
+                        SUBPAGE_RECOVERY_SIZE,
+                        sub_pages,
+                    )
+                    recovered: List[Dict[str, Any]] = []
+                    recovered_ids = set()
+                    for sub_p in sub_pages:
+                        sub_url = f"{BASE_URL}?pageSize={SUBPAGE_RECOVERY_SIZE}&page={sub_p}"
+                        sub_html = _fetch_html(sub_url)
+                        if not page_has_next_data(sub_html) or is_tableless_page(sub_html):
+                            pages_skipped += 1
+                            logger.warning(
+                                "page %d (%d-row sub-page %d): no table, skipped",
+                                page,
+                                SUBPAGE_RECOVERY_SIZE,
+                                sub_p,
+                            )
+                            continue
+                        if date_calibration is None and "/trades/" in (sub_html or ""):
+                            date_calibration = calibrate_table_dates(sub_html)
+                        sub_trades = _extract_page_trades(
+                            sub_html, date_calibration, allow_flight_fallback=False
+                        )
+                        if not sub_trades:
+                            pages_skipped += 1
+                            logger.warning(
+                                "page %d (%d-row sub-page %d): no table, skipped",
+                                page,
+                                SUBPAGE_RECOVERY_SIZE,
+                                sub_p,
+                            )
+                            continue
+                        for st in sub_trades:
+                            tid = st.get('_txId')
+                            if tid is not None and tid in recovered_ids:
+                                continue
+                            if tid is not None:
+                                recovered_ids.add(tid)
+                            recovered.append(st)
+                    trades = recovered
+                    if not trades:
+                        if max_pages and page >= max_pages:
+                            print(f"🛑 Reached max pages limit ({max_pages}). Stopping.")
+                            break
+                        page += 1
+                        time.sleep(2)
+                        continue
+            elif trades:
+                tableless_pages_in_a_row = 0
 
             if not trades:
                 print(f"✅ No more trades found on page {page} (reached end of data).")
@@ -1542,6 +1681,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             # Process the trades
             page_records = []
             page_mapped = 0
+            page_non_equity = 0
             page_unmapped = 0
             page_in_window = 0
             oldest_on_page = None
@@ -1552,9 +1692,13 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                     # Map to schema
                     mapped_record = map_trade_to_schema(trade)
                     if not mapped_record:
-                        page_unmapped += 1
                         total_skipped += 1
-                        total_skipped_unmapped += 1
+                        if is_non_equity_trade(trade):
+                            page_non_equity += 1
+                            total_skipped_non_equity += 1
+                        else:
+                            page_unmapped += 1
+                            total_skipped_unmapped += 1
                         continue
                     page_mapped += 1
                     total_mapped += 1
@@ -1585,14 +1729,16 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                     continue
 
             logger.info(
-                "Page %d: extracted=%d, mapped=%d, unmapped=%d, in_window=%d",
+                "Page %d: extracted=%d, mapped=%d, non_equity=%d, unmapped=%d, in_window=%d",
                 page,
                 page_extracted,
                 page_mapped,
+                page_non_equity,
                 page_unmapped,
                 page_in_window,
             )
-            check_page_mapping_health(page, page_extracted, page_unmapped)
+            # Exclude legitimate non-equity rows (bonds/treasuries/N/A) from the >50% check
+            check_page_mapping_health(page, page_extracted - page_non_equity, page_unmapped)
             
             # Deduplicate records within the batch by unique key
             # (politician_id, ticker, transaction_date, amount, type, owner)
@@ -1787,8 +1933,9 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
         sample = ", ".join(unmatched_politicians[:10])
         unmatched_suffix = f", unmatched({len(unmatched_politicians)})=[{sample}]"
     summary_line = (
-        f"SUMMARY: pages={pages_processed}, extracted={total_extracted}, "
-        f"mapped={total_mapped}, inserted={total_added}, "
+        f"SUMMARY: pages={pages_processed}, pages_skipped={pages_skipped}, "
+        f"extracted={total_extracted}, mapped={total_mapped}, inserted={total_added}, "
+        f"skipped_non_equity={total_skipped_non_equity}, "
         f"skipped_unmapped={total_skipped_unmapped}, "
         f"skipped_no_politician={total_skipped_no_politician}"
         f"{unmatched_suffix}"

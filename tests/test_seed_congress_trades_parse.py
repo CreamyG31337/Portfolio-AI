@@ -501,4 +501,140 @@ def test_date_calibration_fallback_when_no_overlap(seed, caplog, monkeypatch) ->
     assert "no overlapping table/flight trades found" in caplog.text
 
 
+def _make_tableless_from_fixture(include_flight_widget: bool = True) -> str:
+    """Build a table-less page by removing <table> from a copy of ct_page2.html."""
+    from bs4 import BeautifulSoup
+
+    html2 = (_FIXTURES / "ct_page2.html").read_text(encoding="utf-8")
+    soup = BeautifulSoup(html2, "html.parser")
+    for tbl in soup.find_all("table"):
+        tbl.decompose()
+    result = str(soup)
+    if include_flight_widget:
+        widget = (
+            '<script>self.__next_f.push([1,'
+            + json.dumps('1:{"_txId":999999,"txDate":"2026-12-15","txType":"buy",'
+                         '"issuer":{"issuerName":"Apple","issuerTicker":"AAPL:US"},'
+                         '"politician":{"firstName":"Nancy","lastName":"Pelosi"}}')
+            + "])</script>"
+        )
+        result = result.replace("</body>", widget + "</body>")
+    return result
+
+
+def test_mostly_non_equity_bond_page_does_not_raise_and_counts_in_summary(
+    seed, monkeypatch, capsys
+) -> None:
+    # 80 bond/treasury rows (no ticker) + 20 valid equity rows -> must NOT raise
+    bond_trades = [
+        {
+            "_txId": 1000 + i,
+            "issuer": {"issuerName": "US TREASURY NOTE"},
+            "politician": {"firstName": "Diana", "lastName": "Harshbarger"},
+            "txDate": "2026-12-01",
+            "pubDate": "2026-12-10",
+            "txType": "buy",
+            "value": "$15,001 - $50,000",
+        }
+        for i in range(80)
+    ]
+    equity_trades = [
+        {
+            "_txId": 2000 + i,
+            "issuer": {"issuerName": "Apple Inc", "issuerTicker": "AAPL:US"},
+            "politician": {"firstName": "Nancy", "lastName": "Pelosi", "_stateId": "CA"},
+            "txDate": "2026-12-01",
+            "pubDate": "2026-12-10",
+            "txType": "buy",
+            "value": "$15,001 - $50,000",
+        }
+        for i in range(20)
+    ]
+    pages = [(NEXT, bond_trades + equity_trades), (NEXT, [])]
+    ok, fetched = _drive_seed(seed, monkeypatch, pages, months_back=2)
+    assert ok is True
+    assert fetched == [1, 2]
+    out = capsys.readouterr().out
+    assert "skipped_non_equity=80" in out
+    assert "skipped_unmapped=0" in out
+    assert "mapped=20" in out
+
+
+def test_tableless_page_recovers_via_25_row_subpages_and_skips_empty_subpage(
+    seed, monkeypatch, caplog, capsys
+) -> None:
+    html1 = (_FIXTURES / "ct_page1.html").read_text(encoding="utf-8")
+    html2 = (_FIXTURES / "ct_page2.html").read_text(encoding="utf-8")
+    tableless = _make_tableless_from_fixture(include_flight_widget=True)
+
+    # Create a distinct sub-page HTML with unique trade IDs for sub-page 6
+    html2_sub6 = html2
+    for offset, old_id in enumerate(
+        ("20003804916", "20003804917", "20003804918", "20003804919", "20003804920")
+    ):
+        html2_sub6 = html2_sub6.replace(old_id, str(20009990001 + offset))
+
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str) -> str:
+        seen_urls.append(url)
+        if "pageSize=100&page=1" in url:
+            return html1
+        if "pageSize=100&page=2" in url:
+            # Top-level page 2 is table-less (both first try and retry)
+            return tableless
+        if "pageSize=25&page=5" in url:
+            return html2
+        if "pageSize=25&page=6" in url:
+            return html2_sub6
+        if "pageSize=25&page=7" in url:
+            # Sub-page 7 is also table-less -> must be skipped with WARNING
+            return tableless
+        if "pageSize=25&page=8" in url:
+            return tableless
+        return NEXT  # shouldn't be hit because max_pages=2
+
+    monkeypatch.setattr(seed, "get_web_fetch_client", lambda: MagicMock(check_health=lambda: False))
+    monkeypatch.setattr(seed, "fetch_page_direct", fake_fetch)
+    monkeypatch.setattr(seed.time, "sleep", lambda _s: None)
+
+    import supabase_client
+    monkeypatch.setattr(supabase_client, "SupabaseClient", lambda **_k: MagicMock())
+
+    with caplog.at_level("WARNING", logger=seed.logger.name):
+        ok = seed.seed_congress_trades(months_back=2, page_size=100, max_pages=2)
+
+    assert ok is True
+    # Page 2 retried once at pageSize=100, then recovered via pageSize=25 pages 5..8
+    assert seen_urls == [
+        "https://example.com/trades?pageSize=100&page=1",
+        "https://example.com/trades?pageSize=100&page=2",
+        "https://example.com/trades?pageSize=100&page=2",
+        "https://example.com/trades?pageSize=25&page=5",
+        "https://example.com/trades?pageSize=25&page=6",
+        "https://example.com/trades?pageSize=25&page=7",
+        "https://example.com/trades?pageSize=25&page=8",
+    ]
+    assert "page 2 (25-row sub-page 7): no table, skipped" in caplog.text
+    assert "page 2 (25-row sub-page 8): no table, skipped" in caplog.text
+    out = capsys.readouterr().out
+    assert "pages_skipped=2" in out
+
+
+def test_three_consecutive_tableless_pages_raise(seed, monkeypatch) -> None:
+    tableless = _make_tableless_from_fixture(include_flight_widget=True)
+
+    monkeypatch.setattr(seed, "get_web_fetch_client", lambda: MagicMock(check_health=lambda: False))
+    monkeypatch.setattr(seed, "fetch_page_direct", lambda _url: tableless)
+    monkeypatch.setattr(seed.time, "sleep", lambda _s: None)
+
+    import supabase_client
+    monkeypatch.setattr(supabase_client, "SupabaseClient", lambda **_k: MagicMock())
+
+    # Start at page 2 so flight widget fallback is disabled on every page
+    with pytest.raises(seed.ParserBrokenError, match=r"3 consecutive pages without trade table"):
+        seed.seed_congress_trades(months_back=2, page_size=100, start_page=2, max_pages=10)
+
+
+
 
