@@ -1,8 +1,8 @@
-# Backtests of strategies from the Revelio Trading channel (2026-12-15)
+# Backtests: Revelio Trading strategies and the dashboard's own signals (2026-12-15)
 
 Revelio Trading (youtube.com/@RevelioTrading) is a YouTube channel that tests other traders' strategies,
 often with AI agents. This page records what we took from it, what we tested and what we learned, so the
-same ground does not have to be covered again. The code and how to rerun it are in `research/backtest/`.
+same ground does not have to be covered again. The last part tests the dashboard's own BUY/SELL signals. The code and how to rerun it are in `research/backtest/`.
 
 ## What the channel offers
 
@@ -147,3 +147,80 @@ The rules:
   couple of points a year. That still doesn't close the gap to SPY.
 - One period (2011 or 2016 to 2026), mostly a bull market, and the channel's author designed his rules
   with this history in view. Nothing here is an out-of-sample test of the video's rules.
+
+## The dashboard's own signals (2026-12-15)
+
+The real `SignalEngine` (`web_dashboard/signals/signal_engine.py`) was run the way `jobs_signals.py` runs
+it: on the last 126 daily bars (6 months, dividend-adjusted), for every stock in both universes, on every
+trading day. That is 334,189 stock-days, 2011–2026. `fundamentals=None`, because no point-in-time
+fundamentals exist; the engine treats that as a neutral 0.5.
+
+- `research/backtest/signal_cache.py` computes the labels. Its `--verify` mode recomputes 60 random rows per
+  universe from data cut off at that date; all 120 rows were identical, so there is no look-ahead.
+- `label_study.py` scores the labels. For each label it reports the return over the next 5/20/60 days minus
+  SPY's, and the **spread**: the label's average minus the average of all stocks that day. The t-stat uses
+  one spread every 20 trading days, so the 20-day windows don't overlap.
+
+### The labels carry no measurable information
+
+| Universe | Label | Share of days | Next 20 days vs SPY | Spread vs all stocks | t |
+|---|---|---|---|---|---|
+| 2015 list, 2016–2026 | BUY | 4% | −0.22% | −0.10% | −0.1 |
+| | WATCH | 75% | −0.03% | +0.00% | +1.1 |
+| | HOLD | 21% | −0.06% | −0.05% | −1.2 |
+| | SELL | 0.2% | −0.75% | −1.22% | +0.1 |
+| 2010 list, 2011–2026 | BUY | 4% | −0.07% | −0.12% | +0.3 |
+| | WATCH | 74% | +0.05% | +0.01% | −0.3 |
+| | HOLD | 21% | −0.01% | −0.03% | −0.7 |
+| | SELL | 0.2% | −0.62% | −1.35% | +0.2 |
+
+- **BUY does not beat the other stocks.** It is slightly behind at 20 and 60 days in both universes, beats
+  SPY in 48% of cases (the same as any stock), and has a positive spread in only 5 of 11 and 5 of 16 years.
+- **SELL is followed by underperformance (−1.2 to −1.35 points over 20 days),** but it fires on 0.2% of
+  days (~700 times in 334k) and is not statistically distinguishable from noise.
+- **No component helps either** (uptrend, breakout, pullback, timing_ok, the fear levels, momentum).
+  The only t-value past 2 is fear HIGH/EXTREME in the 2010 universe (−0.63 points over 20 days, t −3.2);
+  in the 2015 universe the same signal gives t −0.9.
+- **This measures the price-based part only.** It covers large caps, not micro caps. With fundamentals
+  absent, the fundamental score can't push a label either way.
+
+### Following the labels as a portfolio
+
+`signals_core.py` runs the real engine inside `judge.py` every Friday: it buys BUY stocks (highest
+confidence first, 10% each, at most 10 at once), holds them while they are BUY or WATCH, and sells on HOLD
+or SELL. (`judge.py check` was not run on this one, because the engine makes each run take ~7 minutes. The
+cached labels above passed their own look-ahead check, and the strategy only reads `ctx.bars`.)
+
+| Test from | Variant | Return a year | Max DD | Calmar | Trades | Beat SPY over the same days |
+|---|---|---|---|---|---|---|
+| 2011 | follow the labels | 7.9% | 33.9% | 0.23 | 1,138 | 43% of trades, mean +0.1% |
+| 2011 | same, idle cash in SPY | 13.8% | 35.8% | 0.38 | 1,138 | |
+| 2011 | SPY, bought and held | 13.2% | 33.7% | 0.39 | | |
+| 2016 | follow the labels | 6.9% | 31.0% | 0.22 | 768 | 42% of trades, mean −0.1% |
+| 2016 | same, idle cash in SPY | 14.0% | 32.6% | 0.43 | 768 | |
+| 2016 | SPY, bought and held | 13.8% | 33.7% | 0.41 | | |
+
+With idle cash in SPY it lands on SPY's numbers. On its own it trails, with the same drawdown as buying
+and holding, and its trades are a coin flip against SPY.
+
+### Design problems found on the way
+
+1. **The momentum score barely moves.** 98% of values fall between 0.40 and 0.63, but the rules that use
+   it trigger at > 0.65, < 0.35 and < 0.30. So "upgrade WATCH to BUY" and "downgrade HOLD to WATCH" almost
+   never fire, and momentum only nudges confidence.
+2. **Confidence is mostly a constant.** BUY confidence is 0.53–0.70 with a median of 0.56. SELL is always
+   exactly 0.80. Higher-confidence BUYs did no better.
+3. **WATCH covers opposite situations.** It is the label both for "uptrend, timing not confirmed" and for
+   "downtrend, low risk", so it is 75% of all days and means nothing on its own.
+4. **SELL almost never fires** (0.2% of days), because it needs a DOWNTREND with risk ≥ 50, or extreme fear.
+
+### What to do with this
+
+- **Do not present BUY/SELL as advice,** and do not let other features weight them, until a version is
+  shown to beat "all stocks that day" with the same `label_study.py` run. Re-run that whenever the
+  engine's thresholds change.
+- **If the signals are reworked, score each candidate rule here first.** Rules that predicted nothing
+  ten years back won't predict anything going forward either. The cheapest win would be to calibrate the
+  momentum thresholds to the score's real range (its 5th/95th percentiles are 0.45/0.61).
+- **The useful part may be risk, not direction.** Fear HIGH/EXTREME was the only signal with a hint of
+  meaning. It is worth retesting on its own as a "reduce position" flag rather than a sell.

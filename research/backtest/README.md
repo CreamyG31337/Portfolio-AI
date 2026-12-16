@@ -10,6 +10,9 @@ nothing imports this folder. Findings: `docs/research/REVELIO_TRADING_BACKTESTS.
 | `make_data.py` | Downloads dividend-adjusted daily prices from yfinance into `data/` in judge.py's format and writes `data/markets.csv` (costs). |
 | `sigma_core.py` | Sigma-channel strategy (buy large caps far below their 10-year regression line). |
 | `turtle_core.py` | Turtle breakout (20-day high entry, 2×ATR stop, 10-day low exit). |
+| `signals_core.py` | Follows the dashboard's real `SignalEngine` labels as a weekly portfolio. |
+| `signal_cache.py` | Runs `SignalEngine` on every stock for every day (126-bar window, as production does) → `results/signals_<u>.parquet`; `--verify` checks for look-ahead. |
+| `label_study.py` | Do the labels predict the next 5/20/60 days against SPY and against all stocks that day? |
 | `run_all.py` | Writes every variant into `strategies/`, runs them all, prints the table (`results/table.txt`). |
 | `trade_edge.py` | Per-trade return against SPY over the same days. Use this instead of the win rate. |
 
@@ -19,8 +22,10 @@ From this folder, with the bot's venv:
 
 ```
 ../../venv/Scripts/python.exe make_data.py           # ~2 min, writes data/
-../../venv/Scripts/python.exe run_all.py             # all variants; or: run_all.py turtle
+../../venv/Scripts/python.exe run_all.py             # all variants (~20 min, the signals ones are slow); or: run_all.py turtle
 ../../venv/Scripts/python.exe trade_edge.py sigma_u2015_all3 turtle_u2015_stocks
+../../venv/Scripts/python.exe signal_cache.py U2015 && ../../venv/Scripts/python.exe signal_cache.py U2015 --verify
+../../venv/Scripts/python.exe label_study.py U2015 U2010
 ../../venv/Scripts/python.exe judge.py check strategies/sigma_u2015_all3.py --no-log
 ```
 
