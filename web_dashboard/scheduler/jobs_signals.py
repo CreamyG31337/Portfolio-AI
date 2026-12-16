@@ -50,6 +50,53 @@ AI_EXPLANATION_SIGNALS = {"BUY", "SELL"}
 AI_EXPLANATION_FEAR_LEVELS = {"HIGH", "EXTREME"}
 AI_EXPLANATION_MAX_PER_RUN = 10
 
+# Every label is recorded in stance_history so jobs_stance_outcomes scores it live.
+# A 2011-2026 backtest found no edge in these labels on large caps
+# (docs/research/REVELIO_TRADING_BACKTESTS.md); this keeps scoring them on the real
+# watchlist. BUY/SELL are directional and get scored; WATCH/HOLD are stored only so
+# a BUY or SELL episode ends when the label changes.
+SIGNAL_STANCE_SOURCE = "signal_engine"
+SIGNAL_LABEL_TO_STANCE = {"BUY": "BULLISH", "SELL": "BEARISH", "WATCH": "WATCH", "HOLD": "NEUTRAL"}
+
+
+def _record_signal_stance(postgres: Any, ticker: str, signals: dict, price_df: Any) -> bool:
+    """Append the signal label to stance_history when it changes. Never raises.
+
+    Confidence goes in metadata, not the dedupe key: it drifts a little every night,
+    and keying on it would write a new (overlapping) scored row per ticker per day.
+    """
+    if postgres is None:
+        return False
+    stance = SIGNAL_LABEL_TO_STANCE.get(str(signals.get("overall_signal") or "").upper())
+    if not stance:
+        return False
+    price = None
+    try:
+        close = price_df["Close"].dropna()
+        if len(close):
+            price = float(close.iloc[-1])
+    except Exception:
+        price = None
+    try:
+        from stance_history import record_stance_safe
+        return record_stance_safe(
+            postgres,
+            ticker=ticker,
+            source=SIGNAL_STANCE_SOURCE,
+            stance=stance,
+            confidence=None,
+            price_at_stance=price,
+            metadata={
+                "label": signals.get("overall_signal"),
+                "confidence": signals.get("confidence"),
+                "trend": (signals.get("structure") or {}).get("trend"),
+                "fear_level": (signals.get("fear_risk") or {}).get("fear_level"),
+            },
+        )
+    except Exception as exc:
+        logger.debug("signal stance not recorded for %s: %s", ticker, exc)
+        return False
+
 # Batched 6-month OHLCV prefetch for signal_scan_job (one yf.download per batch
 # instead of one request + 0.5 s sleep per ticker).
 _PRICE_BATCH_SIZE = 50
@@ -321,6 +368,7 @@ def signal_scan_job() -> None:
         processed = 0
         errors = 0
         alerts_sent = 0
+        stances_recorded = 0
         ai_explanations = 0
         global_alert_policy = _resolve_global_alert_policy(supabase_client)
         logger.info(
@@ -407,7 +455,11 @@ def signal_scan_job() -> None:
                 signals = signal_engine.evaluate(
                     ticker, price_df, fundamentals=fundamentals
                 )
-                
+                if 'error' not in signals and _record_signal_stance(
+                    lookthrough_pg, ticker.upper(), signals, price_df
+                ):
+                    stances_recorded += 1
+
                 # Store in database
                 analysis_date = datetime.now(timezone.utc)
                 
@@ -518,7 +570,10 @@ def signal_scan_job() -> None:
                     logger.error(f"Failed to batch upsert ticker_state_snapshots ({len(chunk)} rows): {e}")
         
         duration_ms = int((time.time() - start_time) * 1000)
-        message = f"Processed {processed} tickers, {errors} errors, {alerts_sent} alerts, {ai_explanations} AI notes"
+        message = (
+            f"Processed {processed} tickers, {errors} errors, {alerts_sent} alerts, "
+            f"{ai_explanations} AI notes, {stances_recorded} stance changes"
+        )
         
         try:
             log_job_execution(job_id, True, message, duration_ms)

@@ -224,3 +224,26 @@ and holding, and its trades are a coin flip against SPY.
   momentum thresholds to the score's real range (its 5th/95th percentiles are 0.45/0.61).
 - **The useful part may be risk, not direction.** Fear HIGH/EXTREME was the only signal with a hint of
   meaning. It is worth retesting on its own as a "reduce position" flag rather than a sell.
+
+### Can a recalibration fix it? No (`recalibrate.py`)
+
+18 candidate rules were built only from fields the engine already computes, using daily cross-sectional
+ranks so a threshold means the same in every market: momentum top/bottom deciles, risk-score buckets, the
+fear levels, and trend combined with momentum, breakout or pullback. Each was scored on a **discovery** set
+(the 2010 list, 2011–2018). Any rule with |t| ≥ 2 there was then checked once on a **holdout** (the 2015
+list, 2019–2026).
+
+- Only one rule reached |t| ≥ 2 in discovery: "downtrend + bottom-20% momentum", −0.61 points over 20 days
+  (t −2.3). On the holdout it **reversed** to +0.45 (t +2.4). That is noise, not a signal.
+- Re-ranking momentum by percentile does nothing (top decile −0.10, t −0.1). The fear and risk buckets
+  lean negative in discovery (t −0.8 to −1.4) but never reach significance.
+- **Conclusion:** the price-based components carry no usable information about large caps' next 20 days.
+  Retuning thresholds would only make useless rules fire more often.
+
+### Production change: the labels now score themselves
+
+`jobs_signals.py` records every label change in `stance_history` (source `signal_engine`: BUY → BULLISH,
+SELL → BEARISH; WATCH and HOLD are kept only to end an episode). `jobs_stance_outcomes.py` scores the
+directional ones against each ticker's benchmark at 7/30/90 days, on the real watchlist (micro caps
+included, which this backtest did not cover). Confidence is stored in metadata, not as the dedupe key, so
+its nightly drift does not write a row per ticker per day.
