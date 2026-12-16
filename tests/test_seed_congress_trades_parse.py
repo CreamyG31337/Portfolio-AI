@@ -565,7 +565,11 @@ def test_tableless_page_recovers_via_25_row_subpages_and_skips_empty_subpage(
 ) -> None:
     html1 = (_FIXTURES / "ct_page1.html").read_text(encoding="utf-8")
     html2 = (_FIXTURES / "ct_page2.html").read_text(encoding="utf-8")
-    tableless = _make_tableless_from_fixture(include_flight_widget=True)
+    # Like production page 6 (2026-12-16): no table, but "/trades/" still appears in navigation.
+    tableless = _make_tableless_from_fixture(include_flight_widget=True).replace(
+        "<body", '<body><a href="/trades/">All trades</a><span', 1
+    )
+    assert "/trades/" in tableless and seed.is_tableless_page(tableless)
 
     # Create a distinct sub-page HTML with unique trade IDs for sub-page 6
     html2_sub6 = html2
@@ -638,3 +642,12 @@ def test_three_consecutive_tableless_pages_raise(seed, monkeypatch) -> None:
 
 
 
+
+
+def test_has_trade_rows_ignores_navigation_links(seed) -> None:
+    nav_only = '<html><body><a href="/trades/">All trades</a><a href="/trades?page=7">7</a></body></html>'
+    with_row = '<html><body><a href="/trades/20003805007">row</a></body></html>'
+    assert seed.has_trade_rows(nav_only) is False
+    assert seed.is_tableless_page(nav_only) is True
+    assert seed.has_trade_rows(with_row) is True
+    assert seed.is_tableless_page(with_row) is False

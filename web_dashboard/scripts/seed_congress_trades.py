@@ -458,6 +458,18 @@ def _extract_trades_from_flight(soup: BeautifulSoup) -> List[Dict[str, Any]]:
     return unique_trades
 
 
+_TRADE_ROW_LINK_RE = re.compile(r"/trades/\d+")
+
+
+def has_trade_rows(html: Optional[str]) -> bool:
+    """True when ``html`` contains real trade-row links (``/trades/<id>``).
+
+    A plain ``"/trades/"`` substring is not enough: pages served without their table still
+    contain it in navigation and scripts (seen on page 6 in production, 2026-12-16).
+    """
+    return bool(html) and _TRADE_ROW_LINK_RE.search(html) is not None
+
+
 def calibrate_table_dates(
     html: str,
     now_utc: Optional[datetime] = None,
@@ -578,7 +590,7 @@ def extract_trade_data_from_html(
     # Never parse table dates uncalibrated: the table renders in the browser's time
     # zone, so raw dates are off by a day. Callers without a run-level calibration
     # (e.g. seed_capitol_trades.py) calibrate from this page, or fall back with a warning.
-    if calibration is None and "/trades/" in (html or ""):
+    if calibration is None and has_trade_rows(html):
         calibration = calibrate_table_dates(html, now_utc=now_utc)
 
     if calibration is not None:
@@ -1411,7 +1423,7 @@ def is_tableless_page(html: Optional[str]) -> bool:
     if not html:
         return False
     lower = html.lower()
-    return ("<html" in lower or "<body" in lower) and "/trades/" not in html
+    return ("<html" in lower or "<body" in lower) and not has_trade_rows(html)
 
 
 def subpage_range_for_page(
@@ -1462,7 +1474,7 @@ def check_page_pagination_health(page: int, trades: List[Dict[str, Any]], seen_t
 
 def page_has_next_data(html: Optional[str]) -> bool:
     """True when the HTML carries either the trade table or the Next.js payload."""
-    return bool(html) and ("__next_f.push" in html or "/trades/" in html)
+    return bool(html) and ("__next_f.push" in html or has_trade_rows(html))
 
 
 def reached_cutoff(newest_on_page: Any, cutoff_date: Optional[datetime]) -> bool:
@@ -1584,7 +1596,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             blocked_retries = 0
 
             # Calibrate table date shift & browser TZ once per run on the first table page
-            if date_calibration is None and "/trades/" in (html or ""):
+            if date_calibration is None and has_trade_rows(html):
                 date_calibration = calibrate_table_dates(html)
 
             # Extract trade data (never use flight widget fallback on page > 1)
@@ -1599,7 +1611,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                     page,
                 )
                 retry_html = _fetch_html(url)
-                if page_has_next_data(retry_html) and "/trades/" in (retry_html or ""):
+                if page_has_next_data(retry_html) and has_trade_rows(retry_html):
                     if date_calibration is None:
                         date_calibration = calibrate_table_dates(retry_html)
                     trades = _extract_page_trades(
@@ -1636,7 +1648,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                                 sub_p,
                             )
                             continue
-                        if date_calibration is None and "/trades/" in (sub_html or ""):
+                        if date_calibration is None and has_trade_rows(sub_html):
                             date_calibration = calibrate_table_dates(sub_html)
                         sub_trades = _extract_page_trades(
                             sub_html, date_calibration, allow_flight_fallback=False
