@@ -735,7 +735,9 @@ def cleanup_stale_running_jobs() -> int:
     This function:
     1. Marks them as failed in job_executions
     2. Adds calculation jobs to retry queue
-    3. Deletes the stale records
+    3. Keeps the stale records: they stay in job_executions as 'failed'
+       with the "Container restarted - job interrupted" message, so an
+       interrupted run leaves an audit trail
     
     Returns:
         Number of stale jobs cleaned up
@@ -840,13 +842,26 @@ def cleanup_stale_running_jobs() -> int:
                 except Exception as e:
                     logger.error(f"  ❌ Failed to add {job_name} to retry queue: {e}")
             
-            # Delete the stale record
-            client.supabase.table("job_executions")\
-                .delete()\
-                .eq("id", job['id'])\
-                .execute()
-            
-            logger.info(f"  ✓ Cleaned up stale run for {job_name} (started: {job.get('started_at')})")
+            # The row is deliberately NOT deleted: it now holds status='failed'
+            # with the restart message, which is the only record that this run
+            # was interrupted. A re-run upserts on (job_name, target_date,
+            # fund_name) and overwrites it, so deleting bought nothing.
+            # Safety net: mark_job_failed only logs on error (and is skipped when
+            # target_date is missing). A row left 'running' would also hold the
+            # global AI lock, so close it by id whatever happened above.
+            try:
+                client.supabase.table("job_executions")\
+                    .update({
+                        "status": "failed",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "error_message": "Container restarted - job interrupted",
+                    })\
+                    .eq("id", job['id'])\
+                    .eq("status", "running")\
+                    .execute()
+            except Exception as e:
+                logger.warning(f"  Failed to close stale row {job['id']} for {job_name}: {e}")
+            logger.info(f"  ✓ Marked stale run for {job_name} as failed (started: {job.get('started_at')})")
         
         logger.info(f"✅ Cleaned up {count} stale running job records")
         return count
