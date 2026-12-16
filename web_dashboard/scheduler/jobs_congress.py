@@ -1184,7 +1184,7 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
             
             # Log significant lines to main logger immediately
             if clean_line:
-                if any(x in clean_line for x in ["✅", "❌", "⚠️", "Total added", "Total skipped", "Total errors", "Completed", "Traceback", "Error"]):
+                if any(x in clean_line for x in ["✅", "❌", "⚠️", "SUMMARY:", "parser broken:", "pagination broken:", "date calibration", "Total added", "Total skipped", "Total errors", "Completed", "Traceback", "Error"]):
                     logger.info(f"   [Script] {clean_line}")
                 # Log progress every 60 seconds regardless of content
                 elif time.time() - last_log_time > 60:
@@ -1193,18 +1193,26 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
         
         process.stdout.close()
         return_code = process.wait()
+
+        params_summary = (
+            f"params(months_back={months_back}, start_page={start_page}, max_pages={max_pages})"
+        )
+        summary_lines = [line for line in full_output if line.startswith("SUMMARY:")]
+        parser_broken_lines = [
+            line for line in full_output
+            if "parser broken:" in line
+            or "pagination broken:" in line
+            or "date calibration inconsistent" in line
+        ]
         
         if return_code == 0:
             duration_ms = int((time.time() - start_time) * 1000)
-            # Find completion message
-            completed_lines = [line for line in full_output if 'Total added' in line or 'Total skipped' in line]
-            
-            if completed_lines:
-                # Get the summary line
-                summary = completed_lines[-1] if completed_lines else "Scraping completed"
-                message = summary
+            if summary_lines:
+                summary = summary_lines[-1]
             else:
-                message = "Congress trades scraping completed"
+                completed_lines = [line for line in full_output if 'Total added' in line or 'Total skipped' in line]
+                summary = completed_lines[-1] if completed_lines else "Congress trades scraping completed"
+            message = f"{params_summary} | {summary}"
             
             # Link new scraped trades to sessions (for session-based AI analysis).
             _run_congress_session_backfill(project_root)
@@ -1214,9 +1222,15 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
             logger.info(f"✅ {message}")
         else:
             duration_ms = int((time.time() - start_time) * 1000)
-            # Use last 10 lines as error snippet
-            error_snippet = "\n".join(full_output[-10:])
-            message = f"Script failed with exit code {return_code}. Last output:\n{error_snippet}"
+            if parser_broken_lines:
+                err_line = parser_broken_lines[-1].lstrip("❌").strip()
+                message = f"{err_line} | {params_summary}"
+                if summary_lines:
+                    message = f"{message} | {summary_lines[-1]}"
+            else:
+                # Use last 10 lines as error snippet
+                error_snippet = "\n".join(full_output[-10:])
+                message = f"Script failed with exit code {return_code} | {params_summary}. Last output:\n{error_snippet}"
             # A blocked/partial scrape still saved pages before it stopped; link those too.
             _run_congress_session_backfill(project_root)
             log_job_execution(job_id, success=False, message=message, duration_ms=duration_ms)

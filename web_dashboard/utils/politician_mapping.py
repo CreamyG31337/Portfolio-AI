@@ -17,8 +17,15 @@ Usage:
     politician_id = get_or_create_politician(client, "Charles Roy")  # Returns ID for "Chip Roy"
 """
 
-from typing import Dict, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from weakref import WeakKeyDictionary
 from supabase_client import SupabaseClient
+
+_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+_QUOTED_NICKNAME_RE = re.compile(r'"[^"]*"|“[^”]*”|\([^)]*\)|(?<!\w)\'[^\']*\'(?!\w)')
+_PUNCT_RE = re.compile(r"[^\w\s]")
+_POLITICIANS_CACHE: "WeakKeyDictionary[Any, List[Dict[str, Any]]]" = WeakKeyDictionary()
 
 # Canonical mapping: Trade Name -> (Canonical Name, Bioguide ID)
 # This is the single source of truth for politician name resolution
@@ -190,9 +197,99 @@ def get_or_create_politician(
     return None
 
 
+def normalize_politician_first_last(name: str) -> Optional[Tuple[str, str]]:
+    """Normalize a politician name to ``(first, last)`` for fuzzy fallback matching.
+
+    Lower-cases, drops nickname parts in quotes or parentheses
+    (e.g. ``Charles J. "Chuck" Fleischmann``), strips punctuation and quotes,
+    drops trailing suffixes (Jr, Sr, II, III, IV, V) and single-letter middle
+    initials, then returns ``(first_token, last_token)``.
+    """
+    if not name or not isinstance(name, str):
+        return None
+
+    # Drop parenthetical and quoted nicknames before stripping punctuation
+    cleaned = _QUOTED_NICKNAME_RE.sub(" ", name)
+    cleaned = cleaned.lower()
+    # Replace hyphens with spaces so hyphenated names split cleanly, drop other punctuation
+    cleaned = cleaned.replace("-", " ")
+    cleaned = _PUNCT_RE.sub("", cleaned)
+
+    tokens = [tok for tok in cleaned.split() if tok]
+    while len(tokens) > 2 and tokens[-1] in _NAME_SUFFIXES:
+        tokens.pop()
+    # Also strip suffix if only 2 tokens remain? No, "Jr" wouldn't be a last name if 3+ tokens,
+    # and if 2 tokens like "John Jr" we shouldn't treat "Jr" as last name anyway.
+    while tokens and tokens[-1] in _NAME_SUFFIXES:
+        tokens.pop()
+
+    if len(tokens) < 2:
+        return None
+
+    # Drop single-letter middle initials (strictly between first and last)
+    first = tokens[0]
+    last = tokens[-1]
+    middle = [tok for tok in tokens[1:-1] if len(tok) > 1]
+    _ = middle  # first + last comparison per normalized fallback spec
+    return (first, last)
+
+
+def _format_politician_meta(politician: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'politician_id': politician['id'],
+        'name': politician['name'],
+        'party': politician.get('party'),
+        'state': politician.get('state'),
+        'chamber': politician.get('chamber'),
+    }
+
+
+def match_politician_by_normalized_name(
+    trade_name: str,
+    db_politicians: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return metadata if *exactly one* DB politician matches ``trade_name`` by (first, last).
+
+    If zero or multiple DB politicians match, return None (never guess).
+    """
+    target = normalize_politician_first_last(trade_name)
+    if not target:
+        return None
+
+    matches = [
+        row
+        for row in db_politicians
+        if normalize_politician_first_last(row.get('name', '')) == target
+    ]
+    if len(matches) == 1:
+        return _format_politician_meta(matches[0])
+    return None
+
+
+def _get_all_politicians(client: SupabaseClient) -> List[Dict[str, Any]]:
+    """Fetch and cache the politicians table per client instance for normalized fallback."""
+    try:
+        cached = _POLITICIANS_CACHE.get(client)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+
+    result = client.supabase.table('politicians')\
+        .select('id, name, party, state, chamber')\
+        .execute()
+    rows = list(result.data or [])
+    try:
+        _POLITICIANS_CACHE[client] = rows
+    except TypeError:
+        pass
+    return rows
+
+
 def lookup_politician_metadata(
     client: SupabaseClient,
-    trade_name: str
+    trade_name: str,
+    bioguide_id: Optional[str] = None,
 ) -> Optional[dict]:
     """
     Look up politician metadata (party, state, canonical name) from the database.
@@ -202,50 +299,57 @@ def lookup_politician_metadata(
     Args:
         client: Supabase client instance
         trade_name: Name as it appears in trade data
+        bioguide_id: Optional bioguide ID from payload (e.g. ``"J000309"``);
+            checked first for an exact match when provided.
         
     Returns:
         Dictionary with keys: name, party, state, chamber, politician_id
         Or None if politician not found
     """
-    # Resolve to canonical name first
-    canonical_name, bioguide_id = resolve_politician_name(trade_name)
-    
-    # Look up by canonical name
-    result = client.supabase.table('politicians')\
-        .select('id, name, party, state, chamber')\
-        .eq('name', canonical_name)\
-        .limit(1)\
-        .execute()
-    
-    if result.data:
-        politician = result.data[0]
-        return {
-            'politician_id': politician['id'],
-            'name': politician['name'],
-            'party': politician['party'],
-            'state': politician['state'],
-            'chamber': politician['chamber']
-        }
-    
-    # Try by bioguide ID if we have one
-    if bioguide_id:
+    # 1. Prefer exact bioguide_id match from payload when provided
+    payload_bioguide = str(bioguide_id).strip().upper() if bioguide_id else None
+    if payload_bioguide:
         result = client.supabase.table('politicians')\
             .select('id, name, party, state, chamber')\
-            .eq('bioguide_id', bioguide_id)\
+            .eq('bioguide_id', payload_bioguide)\
             .limit(1)\
             .execute()
-        
         if result.data:
-            politician = result.data[0]
-            return {
-                'politician_id': politician['id'],
-                'name': politician['name'],
-                'party': politician['party'],
-                'state': politician['state'],
-                'chamber': politician['chamber']
-            }
+            return _format_politician_meta(result.data[0])
+
+    # 2. Resolve to canonical name first
+    canonical_name, alias_bioguide = resolve_politician_name(trade_name)
     
-    # Not found - return None (caller can decide to skip or create)
+    # Look up by canonical name
+    if canonical_name:
+        result = client.supabase.table('politicians')\
+            .select('id, name, party, state, chamber')\
+            .eq('name', canonical_name)\
+            .limit(1)\
+            .execute()
+        if result.data:
+            return _format_politician_meta(result.data[0])
+    
+    # 3. Try by alias bioguide ID if we have one (and haven't already tried it)
+    if alias_bioguide and alias_bioguide.upper() != payload_bioguide:
+        result = client.supabase.table('politicians')\
+            .select('id, name, party, state, chamber')\
+            .eq('bioguide_id', alias_bioguide)\
+            .limit(1)\
+            .execute()
+        if result.data:
+            return _format_politician_meta(result.data[0])
+
+    # 4. Normalized first+last fallback (handles middle initials, nicknames, suffixes)
+    all_politicians = _get_all_politicians(client)
+    if all_politicians:
+        match = match_politician_by_normalized_name(canonical_name, all_politicians)
+        if match is None and trade_name and trade_name != canonical_name:
+            match = match_politician_by_normalized_name(trade_name, all_politicians)
+        if match is not None:
+            return match
+    
+    # Not found - return None (caller can decide to skip; never create rows here)
     return None
 
 

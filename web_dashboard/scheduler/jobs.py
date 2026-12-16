@@ -590,15 +590,18 @@ AVAILABLE_JOBS: Dict[str, Dict[str, Any]] = {
         }
     },
     'scrape_congress_trades': {
-        'name': 'Scrape Congress Trades (Manual)',
-        'description': 'Scrape historical congressional trades from external source (uses FlareSolverr if available)',
-        'default_interval_minutes': 0,  # Manual only, no schedule
-        'enabled_by_default': False,  # Manual execution only
+        'name': 'Scrape Congress Trades',
+        'description': 'Scrape congressional trades from external source (uses FlareSolverr if available)',
+        'default_interval_minutes': 1440,
+        'enabled_by_default': True,
         'icon': '🕷️',
+        'cron_triggers': [
+            {'hour': 4, 'minute': 30, 'timezone': 'America/Los_Angeles'}  # Daily 4:30 AM PT
+        ],
         'parameters': {
             'months_back': {
                 'type': 'number',
-                'default': None,
+                'default': 1,
                 'optional': True,
                 'description': 'Number of months back to scrape (None = all available trades)'
             },
@@ -2160,19 +2163,29 @@ def register_default_jobs(scheduler) -> None:
     scheduler.pause_job('rescore_congress_sessions') # Ensure it's paused/manual only
     logger.info("Registered job: rescore_congress_sessions (Manual only)")
     
-    # Scrape Congress Trades (Manual Only)
-    # Always register this so it appears in UI, but it has no schedule
-    # We use a dummy date trigger far in the future
+    # Scrape Congress Trades - daily at 04:30 America/Los_Angeles (months_back=1)
+    # Still runnable manually from the admin page with other parameters.
+    scrape_triggers = AVAILABLE_JOBS['scrape_congress_trades'].get('cron_triggers', [])
+    scrape_trigger_cfg = (
+        scrape_triggers[0]
+        if scrape_triggers
+        else {'hour': 4, 'minute': 30, 'timezone': 'America/Los_Angeles'}
+    )
     scheduler.add_job(
         scrape_congress_trades_job,
-        trigger='date', 
-        run_date=datetime(9999, 12, 31, tzinfo=timezone.utc), # Effectively never
+        trigger=CronTrigger(
+            hour=scrape_trigger_cfg['hour'],
+            minute=scrape_trigger_cfg['minute'],
+            timezone=scrape_trigger_cfg.get('timezone', 'America/Los_Angeles')
+        ),
+        kwargs={'months_back': 1},
         id='scrape_congress_trades',
-        name=f"{get_job_icon('scrape_congress_trades')} Scrape Congress Trades (Manual)",
-        replace_existing=True
+        name=f"{get_job_icon('scrape_congress_trades')} Scrape Congress Trades",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True
     )
-    scheduler.pause_job('scrape_congress_trades') # Ensure it's paused/manual only
-    logger.info("Registered job: scrape_congress_trades (Manual only)")
+    logger.info("Registered job: scrape_congress_trades (daily 04:30 America/Los_Angeles, months_back=1)")
     
     # Congress trades job - nightly batches (Pacific time)
     if AVAILABLE_JOBS['congress_trades']['enabled_by_default']:

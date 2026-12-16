@@ -20,14 +20,24 @@ import argparse
 import re
 import json
 from pathlib import Path
-from datetime import datetime, timedelta
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, Any, Optional, List
 
-# Fix Windows console encoding
-if sys.platform == 'win32':
+# Fix Windows console encoding (only when run as a script so importing in pytest
+# does not wrap/close pytest's captured stdout/stderr streams).
+if sys.platform == 'win32' and __name__ == '__main__':
     import io
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    elif hasattr(sys.stdout, 'buffer'):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    elif hasattr(sys.stderr, 'buffer'):
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
@@ -173,80 +183,271 @@ def fetch_page_direct(url: str) -> Optional[str]:
         return None
 
 
-def extract_trade_data_from_html(html: str) -> List[Dict[str, Any]]:
-    """Extract trade data from Next.js embedded scripts."""
-    trades = []
-    
-    soup = BeautifulSoup(html, 'html.parser')
+_FLIGHT_REF_RE = re.compile(r"^\$([0-9a-fA-F]+)$")
+_FLIGHT_ROW_START_RE = re.compile(r"(?:^|[\r\n])([0-9a-fA-F]+):(?=\s*[\{\[])")
+_NEXT_F_PUSH_STR_RE = re.compile(r'__next_f\.push\(\[\s*\d+\s*,\s*(?=")')
+
+
+def _extract_next_f_payload(all_script_text: str) -> str:
+    """Decode Next.js ``__next_f.push([n, "..."])`` string chunks into a flight payload.
+
+    Falls back to simple unescaping when the script text is not wrapped in standard
+    JSON-quoted ``__next_f.push`` calls.
+    """
+    decoder = json.JSONDecoder()
+    chunks: List[str] = []
+    for match in _NEXT_F_PUSH_STR_RE.finditer(all_script_text):
+        try:
+            chunk, _ = decoder.raw_decode(all_script_text, match.end())
+            if isinstance(chunk, str):
+                chunks.append(chunk)
+        except json.JSONDecodeError:
+            continue
+
+    if chunks:
+        return "".join(chunks)
+
+    return all_script_text.replace('\\"', '"').replace('\\\\', '\\').replace('\\n', '\n')
+
+
+def build_flight_ref_map(payload: str) -> Dict[str, Any]:
+    """Build a ``row_id -> parsed JSON object`` map for all ``<id>:{...}`` / ``<id>:[...]`` rows."""
+    decoder = json.JSONDecoder()
+    ref_map: Dict[str, Any] = {}
+    for match in _FLIGHT_ROW_START_RE.finditer(payload):
+        row_id = match.group(1).lower()
+        val_start = match.end()
+        while val_start < len(payload) and payload[val_start].isspace():
+            val_start += 1
+        try:
+            obj, _ = decoder.raw_decode(payload, val_start)
+            ref_map[row_id] = obj
+        except json.JSONDecodeError:
+            continue
+    return ref_map
+
+
+def resolve_flight_refs(
+    obj: Any,
+    ref_map: Dict[str, Any],
+    max_depth: int = 8,
+    _depth: int = 0,
+    _seen: Optional[set] = None,
+) -> Any:
+    """Recursively replace ``$<id>`` flight references with their objects from ``ref_map``."""
+    if _depth >= max_depth or not ref_map:
+        return obj
+
+    if isinstance(obj, str):
+        m = _FLIGHT_REF_RE.match(obj)
+        if m:
+            key = m.group(1).lower()
+            if key in ref_map and (_seen is None or key not in _seen):
+                next_seen = {key} if _seen is None else (_seen | {key})
+                return resolve_flight_refs(
+                    ref_map[key],
+                    ref_map,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    _seen=next_seen,
+                )
+        return obj
+
+    if isinstance(obj, dict):
+        return {
+            k: resolve_flight_refs(v, ref_map, max_depth=max_depth, _depth=_depth + 1, _seen=_seen)
+            for k, v in obj.items()
+        }
+
+    if isinstance(obj, list):
+        return [
+            resolve_flight_refs(item, ref_map, max_depth=max_depth, _depth=_depth + 1, _seen=_seen)
+            for item in obj
+        ]
+
+    return obj
+
+
+_TABLE_SIZE_MAP: Dict[str, str] = {
+    "<1k": "$1 - $1,000",
+    "1k-15k": "$1,001 - $15,000",
+    "15k-50k": "$15,001 - $50,000",
+    "50k-100k": "$50,001 - $100,000",
+    "100k-250k": "$100,001 - $250,000",
+    "250k-500k": "$250,001 - $500,000",
+    "500k-1m": "$500,001 - $1,000,000",
+    "1m-5m": "$1,000,001 - $5,000,000",
+    "5m-25m": "$5,000,001 - $25,000,000",
+    "25m-50m": "$25,000,001 - $50,000,000",
+    ">50m": "Over $50,000,000",
+    ">1m": "Over $1,000,000",
+}
+
+
+def _parse_table_size(raw: Optional[str]) -> str:
+    """Convert capitoltrades table size shorthand (e.g. '15K–50K') to standard DB range."""
+    if not raw:
+        return ""
+    text = str(raw).strip()
+    if not text or text.upper() in {"N/A", "--"}:
+        return ""
+    # Normalize en-dash / em-dash to hyphen and strip spaces for lookup
+    key = re.sub(r"[\u2013\u2014]", "-", text).replace(" ", "").lower()
+    if key in _TABLE_SIZE_MAP:
+        return _TABLE_SIZE_MAP[key]
+    return re.sub(r"[\u2013\u2014]", " - ", text)
+
+
+def parse_table_date(
+    raw: Optional[str],
+    reference_date: Optional[date] = None,
+) -> Optional[str]:
+    """Parse a capitoltrades HTML table date cell (e.g. '06:05 | Today', '11 Dec | 2026') to YYYY-MM-DD."""
+    if not raw:
+        return None
+    ref = reference_date or datetime.now(timezone.utc).date()
+    cleaned = re.sub(r"[\|\n\r\t]+", " ", str(raw))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    if "today" in lower:
+        return ref.isoformat()
+    if "yesterday" in lower:
+        return (ref - timedelta(days=1)).isoformat()
+
+    # Strip leading HH:MM time if present alongside a date
+    no_time = re.sub(r"^\d{1,2}:\d{2}\s*", "", cleaned).strip()
+
+    for candidate in (no_time, cleaned):
+        for fmt in ("%d %b %Y", "%d %B %Y", "%b %d %Y", "%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(candidate, fmt).date().isoformat()
+            except ValueError:
+                continue
+
+    # Match embedded "11 Dec 2026" or "Dec 11 2026"
+    m = re.search(r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b", cleaned)
+    if m:
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                return datetime.strptime(m.group(1), fmt).date().isoformat()
+            except ValueError:
+                continue
+
+    return None
+
+
+def _parse_table_price(raw: Optional[str]) -> Optional[float]:
+    """Parse a table price cell like '$117.12' or '$1,113.23' to float, or None."""
+    if not raw:
+        return None
+    cleaned = str(raw).strip().replace("$", "").replace(",", "")
+    if not cleaned or cleaned.upper() in {"N/A", "--"}:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_table_time_minutes(raw: Optional[str]) -> Optional[int]:
+    """Extract ``HH:MM`` as minutes since midnight from a published cell, or None."""
+    if not raw:
+        return None
+    m = re.search(r"\b(\d{1,2}):(\d{2})\b", str(raw))
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return None
+
+
+@dataclass(frozen=True)
+class DateCalibration:
+    """Browser-timezone calibration derived from overlapping HTML-table and flight trades."""
+
+    tx_shift_days: int
+    display_offset_hours: float
+    overlap_count: int
+    source: str  # "calibrated" or "fallback"
+
+    def local_reference_date(self, now_utc: Optional[datetime] = None) -> date:
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return (now + timedelta(hours=self.display_offset_hours)).date()
+
+
+def _fallback_display_offset_hours(tz_name: str, now_utc: Optional[datetime] = None) -> float:
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    try:
+        offset = now.astimezone(ZoneInfo(tz_name)).utcoffset()
+        if offset is not None:
+            return offset.total_seconds() / 3600.0
+    except Exception as exc:
+        logger.warning("Could not resolve timezone %r (%s); defaulting offset to -8h", tz_name, exc)
+    return -8.0
+
+
+def _format_offset_hours(hours: float) -> str:
+    if float(hours).is_integer():
+        return f"{int(hours):+d}h"
+    return f"{hours:+.1f}h"
+
+
+def _extract_trades_from_flight(soup: BeautifulSoup) -> List[Dict[str, Any]]:
+    """Extract trade objects from Next.js ``__next_f.push`` scripts (resolving ``$<id>`` refs)."""
+    trades: List[Dict[str, Any]] = []
     scripts = soup.find_all('script')
-    
-    # Look for __next_f.push scripts containing trade data
+
     all_script_text = ""
     for script in scripts:
         if script.string and '__next_f.push' in script.string:
-            all_script_text += script.string
-    
+            all_script_text += script.string + "\n"
+
     if not all_script_text:
-        logger.warning("No Next.js data scripts found")
         return trades
-    
-    # Extract JSON-like trade objects
-    
-    # Unescape common patterns
-    unescaped = all_script_text.replace('\\"', '"').replace('\\\\', '\\')
-    
-    # Try to find trade entries by looking for _txId patterns and extracting surrounding context
+
+    payload = _extract_next_f_payload(all_script_text)
+    ref_map = build_flight_ref_map(payload)
+
     tx_id_pattern = r'"_txId"\s*:\s*(\d+)'
-    tx_matches = list(re.finditer(tx_id_pattern, unescaped))
-    
-    logger.info(f"Found {len(tx_matches)} potential transaction IDs")
-    
+    tx_matches = list(re.finditer(tx_id_pattern, payload))
     if not tx_matches:
-        # Fallback: try parsing tables from HTML
-        return extract_trades_from_table(soup)
-    
-    # For each transaction ID, try to extract the surrounding trade object
+        return trades
+
+    decoder = json.JSONDecoder()
     for match in tx_matches:
-        tx_id = match.group(1)
         start_pos = match.start()
-        
-        # Look backwards for the opening brace
+
         brace_count = 0
         obj_start = start_pos
         for i in range(start_pos, -1, -1):
-            if unescaped[i] == '}':
+            if payload[i] == '}':
                 brace_count += 1
-            elif unescaped[i] == '{':
+            elif payload[i] == '{':
                 if brace_count == 0:
                     obj_start = i
                     break
                 brace_count -= 1
-        
-        # Look forwards for the closing brace
-        brace_count = 1  # We start after the opening brace
-        obj_end = len(unescaped)
-        i = obj_start + 1
-        while i < len(unescaped):
-            if unescaped[i] == '{':
-                brace_count += 1
-            elif unescaped[i] == '}':
-                brace_count -= 1
-                if brace_count == 0:
-                    obj_end = i + 1
-                    break
-            i += 1
-        
+
         try:
-            obj_str = unescaped[obj_start:obj_end]
-            trade_obj = json.loads(obj_str)
-            
-            # Validate it looks like a trade
+            trade_obj, _ = decoder.raw_decode(payload, obj_start)
+            if not isinstance(trade_obj, dict):
+                continue
+            if ref_map:
+                trade_obj = resolve_flight_refs(trade_obj, ref_map)
+
             if '_txId' in trade_obj and ('politician' in trade_obj or 'txDate' in trade_obj):
                 trades.append(trade_obj)
         except json.JSONDecodeError:
             continue
-    
-    # Deduplicate by transaction ID
+
     seen_ids = set()
     unique_trades = []
     for trade in trades:
@@ -254,107 +455,297 @@ def extract_trade_data_from_html(html: str) -> List[Dict[str, Any]]:
         if tx_id and tx_id not in seen_ids:
             seen_ids.add(tx_id)
             unique_trades.append(trade)
-    
-    logger.info(f"Successfully extracted {len(unique_trades)} unique trades from scripts")
     return unique_trades
 
 
-def extract_trades_from_table(soup: BeautifulSoup) -> List[Dict[str, Any]]:
-    """Fallback: Extract trade data from HTML table."""
-    trades = []
-    
-    # Find all trade links (each row has a link like /trades/12345)
-    trade_links = soup.find_all('a', href=lambda h: h and h.startswith('/trades/'))
-    
+def calibrate_table_dates(
+    html: str,
+    now_utc: Optional[datetime] = None,
+) -> DateCalibration:
+    """Calibrate HTML table date shift and browser timezone offset from overlapping flight trades.
+
+    Raises ``ParserBrokenError("date calibration inconsistent: ...")`` when fewer than 80%
+    of overlapping rows agree on the shift or timezone offset.
+    Falls back to ``CONGRESS_TRADES_DISPLAY_TZ`` (default ``America/Los_Angeles``) and
+    ``tx_shift=+1`` when no overlapping rows are present.
+    """
+    soup = BeautifulSoup(html, 'html.parser')
+    table_trades = extract_trades_from_table(soup, reference_date=None, tx_shift_days=0)
+    flight_trades = _extract_trades_from_flight(soup)
+
+    flight_by_id = {
+        int(t['_txId']): t for t in flight_trades if t.get('_txId') is not None
+    }
+
+    tx_shifts: List[int] = []
+    tz_offsets: List[float] = []
+
+    for row in table_trades:
+        tx_id = row.get('_txId')
+        if tx_id is None or int(tx_id) not in flight_by_id:
+            continue
+        flight = flight_by_id[int(tx_id)]
+
+        # 1. Compare flight txDate (UTC date) vs unshifted table traded date
+        table_tx_str = row.get('txDate')
+        flight_tx_str = flight.get('txDate')
+        if table_tx_str and flight_tx_str:
+            try:
+                table_tx = datetime.strptime(str(table_tx_str)[:10], "%Y-%m-%d").date()
+                flight_tx = datetime.strptime(str(flight_tx_str)[:10], "%Y-%m-%d").date()
+                tx_shifts.append((flight_tx - table_tx).days)
+            except ValueError:
+                pass
+
+        # 2. Compare table published HH:MM (browser local) vs flight pubDate (UTC)
+        raw_pub_cell = row.get('_rawPubCell')
+        flight_pub_str = flight.get('pubDate')
+        table_mins = _parse_table_time_minutes(raw_pub_cell)
+        if table_mins is not None and flight_pub_str and 'T' in str(flight_pub_str):
+            try:
+                pub_dt = datetime.fromisoformat(str(flight_pub_str).replace('Z', '+00:00'))
+                pub_utc = pub_dt.astimezone(timezone.utc)
+                utc_mins = pub_utc.hour * 60 + pub_utc.minute
+                diff_mins = (table_mins - utc_mins) % 1440
+                if diff_mins > 720:
+                    diff_mins -= 1440
+                # Round to nearest 15 minutes so seconds do not split buckets
+                offset_h = round(diff_mins / 15.0) * 15.0 / 60.0
+                tz_offsets.append(offset_h)
+            except ValueError:
+                pass
+
+    default_tz = os.getenv("CONGRESS_TRADES_DISPLAY_TZ", "America/Los_Angeles")
+
+    if not tx_shifts:
+        fallback_offset = _fallback_display_offset_hours(default_tz, now_utc=now_utc)
+        logger.warning(
+            "date calibration: no overlapping table/flight trades found; "
+            "falling back to tx_shift=+1d, display_tz=%s (offset=%s)",
+            default_tz,
+            _format_offset_hours(fallback_offset),
+        )
+        return DateCalibration(
+            tx_shift_days=1,
+            display_offset_hours=fallback_offset,
+            overlap_count=0,
+            source="fallback",
+        )
+
+    tx_counts = Counter(tx_shifts)
+    best_tx_shift, tx_agree = tx_counts.most_common(1)[0]
+    if tx_agree / len(tx_shifts) < 0.80:
+        raise ParserBrokenError(
+            f"date calibration inconsistent: tx_shift_days={dict(tx_counts)} "
+            f"({tx_agree}/{len(tx_shifts)} agree)"
+        )
+
+    if tz_offsets:
+        tz_counts = Counter(tz_offsets)
+        best_offset, tz_agree = tz_counts.most_common(1)[0]
+        if tz_agree / len(tz_offsets) < 0.80:
+            raise ParserBrokenError(
+                f"date calibration inconsistent: display_offset_hours={dict(tz_counts)} "
+                f"({tz_agree}/{len(tz_offsets)} agree)"
+            )
+    else:
+        best_offset = _fallback_display_offset_hours(default_tz, now_utc=now_utc)
+
+    logger.info(
+        "date calibration: tx_shift=%+dd, display offset=%s from %d rows",
+        best_tx_shift,
+        _format_offset_hours(best_offset),
+        len(tx_shifts),
+    )
+    return DateCalibration(
+        tx_shift_days=best_tx_shift,
+        display_offset_hours=best_offset,
+        overlap_count=len(tx_shifts),
+        source="calibrated",
+    )
+
+
+def extract_trade_data_from_html(
+    html: str,
+    reference_date: Optional[date] = None,
+    calibration: Optional[DateCalibration] = None,
+    now_utc: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Extract trade data from HTML table (primary) or Next.js flight scripts (fallback)."""
+    soup = BeautifulSoup(html, 'html.parser')
+
+    # Never parse table dates uncalibrated: the table renders in the browser's time
+    # zone, so raw dates are off by a day. Callers without a run-level calibration
+    # (e.g. seed_capitol_trades.py) calibrate from this page, or fall back with a warning.
+    if calibration is None and "/trades/" in (html or ""):
+        calibration = calibrate_table_dates(html, now_utc=now_utc)
+
+    if calibration is not None:
+        ref_date = reference_date or calibration.local_reference_date(now_utc=now_utc)
+        tx_shift = calibration.tx_shift_days
+    else:
+        ref_date = reference_date
+        tx_shift = 0
+
+    # Primary source: rendered HTML trade table (contains the actual paginated page rows;
+    # the Next.js flight payload only carries a repeating 12-trade "latest" widget).
+    table_trades = extract_trades_from_table(
+        soup, reference_date=ref_date, tx_shift_days=tx_shift
+    )
+    if table_trades:
+        return table_trades
+
+    # Fallback: Next.js __next_f.push flight payload (with $<id> reference resolution)
+    flight_trades = _extract_trades_from_flight(soup)
+    if flight_trades:
+        logger.info(
+            f"Successfully extracted {len(flight_trades)} unique trades from flight fallback"
+        )
+    else:
+        logger.warning("No HTML trade table or Next.js data scripts found")
+    return flight_trades
+
+
+def extract_trades_from_table(
+    soup: BeautifulSoup,
+    reference_date: Optional[date] = None,
+    tx_shift_days: int = 0,
+) -> List[Dict[str, Any]]:
+    """Primary extractor: parse trade rows from capitoltrades' rendered HTML table."""
+    trades: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    # Find all trade links (each row has a link like /trades/20003805007)
+    trade_links = soup.find_all('a', href=lambda h: h and '/trades/' in h)
+    if not trade_links:
+        return trades
+
     for link in trade_links:
         try:
-            # Get the transaction ID from the URL
             href = link.get('href', '')
             tx_id_match = re.search(r'/trades/(\d+)', href)
             if not tx_id_match:
                 continue
             tx_id = int(tx_id_match.group(1))
-            
-            # Navigate up to find the row container
-            row = link.find_parent('tr') or link.find_parent('div')
+            if tx_id in seen_ids:
+                continue
+
+            row = link.find_parent('tr')
             if not row:
                 continue
-            
-            # Try to find cells/columns
-            cells = row.find_all(['td', 'div'])
-            
-            # Find politician link
-            politician_link = row.find('a', href=lambda h: h and '/politicians/' in h)
-            # Find issuer link
-            issuer_link = row.find('a', href=lambda h: h and '/issuers/' in h)
-            
-            trade = {
+            tds = row.find_all('td')
+            if len(tds) < 8:
+                continue
+
+            trade: Dict[str, Any] = {
                 '_txId': tx_id,
                 'politician': {},
-                'issuer': {}
+                'issuer': {},
             }
-            
+
+            # Col 0: Politician (name, bioguide_id, party, chamber, state)
+            pol_cell = tds[0]
+            politician_link = pol_cell.find('a', href=lambda h: h and '/politicians/' in h)
             if politician_link:
-                # Get the politician cell - it contains "Name Party Chamber State" format
-                politician_cell = politician_link.find_parent(['td', 'div'])
-                politician_cell_text = ''
-                if politician_cell:
-                    # Get all text from the cell (includes party, chamber, state)
-                    politician_cell_text = politician_cell.get_text(separator=' ', strip=True)
-                
-                # Extract just the name from the link
-                politician_name = politician_link.get_text(strip=True)
-                trade['politician']['firstName'] = politician_name.split()[0] if politician_name else ''
-                trade['politician']['lastName'] = ' '.join(politician_name.split()[1:]) if politician_name else ''
-                
-                # Extract party from the cell text (format: "Name Party Chamber State")
-                if politician_cell_text:
-                    party = extract_party_from_text(politician_cell_text)
-                    if party:
-                        trade['politician']['party'] = party
-                    
-                    # Also try to extract chamber and state from the cell text
-                    # Format is typically: "Name Party Chamber State"
-                    # Chamber is usually "House" or "Senate"
-                    chamber_match = re.search(r'\b(House|Senate)\b', politician_cell_text, re.IGNORECASE)
-                    if chamber_match:
-                        trade['politician']['chamber'] = chamber_match.group(1).title()
-                    
-                    # State is typically 2-letter code at the end
-                    state_match = re.search(r'\b([A-Z]{2})\b(?:\s|$)', politician_cell_text)
-                    if state_match:
-                        trade['politician']['state'] = state_match.group(1).upper()
-            
+                pol_href = politician_link.get('href', '')
+                bio_match = re.search(r'/politicians/([A-Za-z0-9]+)', pol_href)
+                if bio_match:
+                    bioguide = bio_match.group(1).upper()
+                    trade['_politicianId'] = bioguide
+                    trade['politician']['_politicianId'] = bioguide
+
+                pol_name = politician_link.get_text(" ", strip=True)
+                parts = pol_name.split()
+                if parts:
+                    trade['politician']['firstName'] = parts[0]
+                    trade['politician']['lastName'] = ' '.join(parts[1:])
+
+            party_el = pol_cell.find('span', class_=lambda c: c and 'party' in c)
+            chamber_el = pol_cell.find('span', class_=lambda c: c and 'chamber' in c)
+            state_el = pol_cell.find('span', class_=lambda c: c and 'us-state' in c)
+
+            pol_cell_text = pol_cell.get_text(separator=' ', strip=True)
+            party_val = party_el.get_text(strip=True) if party_el else extract_party_from_text(pol_cell_text)
+            if party_val:
+                trade['politician']['party'] = party_val
+
+            chamber_val = chamber_el.get_text(strip=True) if chamber_el else None
+            if not chamber_val:
+                cm = re.search(r'\b(House|Senate)\b', pol_cell_text, re.IGNORECASE)
+                chamber_val = cm.group(1) if cm else None
+            if chamber_val:
+                trade['politician']['chamber'] = chamber_val.title()
+                trade['chamber'] = chamber_val.lower()
+
+            state_val = state_el.get_text(strip=True) if state_el else extract_state_from_text(pol_cell_text)
+            if state_val:
+                trade['politician']['_stateId'] = state_val.upper()[:2]
+
+            # Col 1: Traded Issuer (issuerName + issuerTicker)
+            issuer_cell = tds[1]
+            issuer_link = issuer_cell.find('a', href=lambda h: h and '/issuers/' in h)
             if issuer_link:
-                issuer_text = issuer_link.get_text(strip=True)
-                # Try to extract ticker (usually shown as "COMPANY (TICKER)")
-                ticker_match = re.search(r'\(([A-Z]+)\)', issuer_text)
+                trade['issuer']['issuerName'] = issuer_link.get_text(" ", strip=True)
+            ticker_el = issuer_cell.find('span', class_=lambda c: c and 'issuer-ticker' in c)
+            if ticker_el:
+                raw_ticker = ticker_el.get_text(strip=True)
+                if raw_ticker and raw_ticker.upper() not in {'N/A', '--'}:
+                    trade['issuer']['issuerTicker'] = raw_ticker
+            elif issuer_link:
+                issuer_text = issuer_cell.get_text(" ", strip=True)
+                ticker_match = re.search(r'\b([A-Z]{1,5}:[A-Z]{2})\b', issuer_text)
                 if ticker_match:
-                    trade['issuer']['issuerTicker'] = ticker_match.group(1) + ':US'
-                trade['issuer']['issuerName'] = re.sub(r'\s*\([A-Z]+\)\s*', '', issuer_text).strip()
-            
-            # Extract owner from the full row text (format: "... Owner Type Amount ...")
-            # Get the full row text to extract owner
-            if row:
-                row_text = row.get_text(separator=' ', strip=True)
-                if row_text:
-                    owner = extract_owner_from_text(row_text)
-                    if owner:
-                        trade['owner'] = owner
-            
+                    trade['issuer']['issuerTicker'] = ticker_match.group(1)
+
+            # Col 2: Published (disclosure_date in browser-local US time)
+            raw_pub_text = tds[2].get_text(" | ", strip=True)
+            trade['_rawPubCell'] = raw_pub_text
+            pub_iso = parse_table_date(raw_pub_text, reference_date=reference_date)
+            if pub_iso:
+                trade['pubDate'] = pub_iso
+
+            # Col 3: Traded (transaction_date = table traded date + tx_shift_days)
+            tx_iso = parse_table_date(tds[3].get_text(" | ", strip=True), reference_date=reference_date)
+            if tx_iso:
+                if tx_shift_days:
+                    shifted = datetime.strptime(tx_iso, "%Y-%m-%d").date() + timedelta(days=tx_shift_days)
+                    tx_iso = shifted.isoformat()
+                trade['txDate'] = tx_iso
+
+            # Col 5: Owner
+            owner_text = tds[5].get_text(" ", strip=True)
+            if owner_text:
+                trade['owner'] = owner_text
+
+            # Col 6: Type (buy / sell / exchange / receive)
+            type_text = tds[6].get_text(" ", strip=True)
+            if type_text:
+                trade['txType'] = type_text
+
+            # Col 7: Size (amount range)
+            size_text = _parse_table_size(tds[7].get_text(" ", strip=True))
+            if size_text:
+                trade['value'] = size_text
+
+            # Col 8: Price (optional)
+            if len(tds) > 8:
+                price_val = _parse_table_price(tds[8].get_text(" ", strip=True))
+                if price_val is not None:
+                    trade['price'] = price_val
+
+            seen_ids.add(tx_id)
             trades.append(trade)
-        
         except Exception as e:
             logger.debug(f"Error parsing table row: {e}")
             continue
-    
-    logger.info(f"Extracted {len(trades)} trades from table (fallback method)")
+
+    logger.info(f"Successfully extracted {len(trades)} unique trades from HTML table")
     return trades
 
 
 def clean_ticker(issuer_data: Optional[Dict[str, Any]]) -> Optional[str]:
     """Extracts ticker from 'NVDA:US' format or uses the ticker field directly"""
-    if not issuer_data:
+    if not isinstance(issuer_data, dict) or not issuer_data:
         return None
     
     # Check for issuerTicker (newer format)
@@ -601,15 +992,15 @@ def map_trade_to_schema(trade_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Map scraped trade data to congress_trades schema"""
     try:
         # Extract politician info
-        politician = trade_data.get('politician', {})
-        if not politician:
+        politician = trade_data.get('politician')
+        if not isinstance(politician, dict) or not politician:
             # Fallback: Treat trade_data as politician object (sometimes keys are at top level)
             politician = trade_data
-            logger.debug(f"Politician object empty, falling back to top-level trade data. Keys: {list(trade_data.keys())}")
+            logger.debug(f"Politician object empty or unresolved, falling back to top-level trade data. Keys: {list(trade_data.keys())}")
         
         # Build politician name
-        first_name = politician.get('firstName', '').strip()
-        last_name = politician.get('lastName', '').strip()
+        first_name = str(politician.get('firstName') or '').strip()
+        last_name = str(politician.get('lastName') or '').strip()
         if not first_name and not last_name:
             return None
         
@@ -619,9 +1010,14 @@ def map_trade_to_schema(trade_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             
         # Normalize name (handle nicknames/aliases)
         politician_name = normalize_politician_name(politician_name)
+
+        # Preserve bioguide ID from payload if present (e.g. "_politicianId": "J000309")
+        bioguide_id = politician.get('_politicianId') or trade_data.get('_politicianId')
+        if bioguide_id:
+            bioguide_id = str(bioguide_id).strip().upper() or None
         
         # Get chamber
-        chamber = normalize_chamber(politician.get('chamber'))
+        chamber = normalize_chamber(politician.get('chamber') or trade_data.get('chamber'))
         if not chamber:
             # Try to infer from party info or default
             chamber = 'House'  # Default, will be updated if better info available
@@ -785,7 +1181,9 @@ def map_trade_to_schema(trade_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     state = None
         
         # Extract issuer/ticker
-        issuer = trade_data.get('issuer', {})
+        issuer = trade_data.get('issuer')
+        if not isinstance(issuer, dict):
+            issuer = {}
         ticker = clean_ticker(issuer)
         if not ticker:
             return None
@@ -850,7 +1248,7 @@ def map_trade_to_schema(trade_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             amount = ''
         
         # Extract company name (cleaned)
-        issuer_name = trade_data.get('issuer', {}).get('issuerName', '').strip()
+        issuer_name = str(issuer.get('issuerName') or '').strip()
         # Clean company name
         if issuer_name:
             issuer_name = re.sub(r'\s*\([A-Z]+\)\s*', '', issuer_name).strip()
@@ -949,6 +1347,7 @@ def map_trade_to_schema(trade_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             'ticker': ticker,
             'company_name': issuer_name,  # Added for securities table upsert
             'politician': politician_name,
+            'bioguide_id': bioguide_id,  # Popped before DB upsert; used for exact lookup
             'chamber': chamber,
             'party': party,
             'state': state,
@@ -975,11 +1374,35 @@ BLOCKED_PAGE_BACKOFF_S = (60, 180, 600)
 # Late filers can make a whole page old (page 27 on 2026-11-03 was all 2024 trades), so
 # one old page is not proof we've gone back far enough.
 CUTOFF_STOP_CONSECUTIVE_PAGES = 3
+# Hard stop when months_back is set: stop after N consecutive pages with zero in-window trades.
+NO_IN_WINDOW_STOP_CONSECUTIVE_PAGES = 25
+
+
+class ParserBrokenError(RuntimeError):
+    """Raised when a page yields >=5 trades and >50% fail to map."""
+
+
+def check_page_mapping_health(page: int, extracted_count: int, unmapped_count: int) -> None:
+    """Fail loudly when a page's trades overwhelmingly fail to map."""
+    if extracted_count >= 5 and unmapped_count * 2 > extracted_count:
+        raise ParserBrokenError(
+            f"parser broken: page {page}, {unmapped_count} of {extracted_count} trades unmappable"
+        )
+
+
+def check_page_pagination_health(page: int, trades: List[Dict[str, Any]], seen_tx_ids: set) -> None:
+    """Fail loudly when every trade ID on a page was already seen earlier in this run."""
+    page_tx_ids = [t.get('_txId') for t in trades if t.get('_txId') is not None]
+    if not page_tx_ids:
+        return
+    if seen_tx_ids and all(tid in seen_tx_ids for tid in page_tx_ids):
+        raise ParserBrokenError(f"pagination broken: page {page} repeats earlier trades")
+    seen_tx_ids.update(page_tx_ids)
 
 
 def page_has_next_data(html: Optional[str]) -> bool:
-    """True when the HTML carries the Next.js payload trades are parsed from."""
-    return bool(html) and "__next_f.push" in html
+    """True when the HTML carries either the trade table or the Next.js payload."""
+    return bool(html) and ("__next_f.push" in html or "/trades/" in html)
 
 
 def reached_cutoff(newest_on_page: Any, cutoff_date: Optional[datetime]) -> bool:
@@ -1050,9 +1473,19 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     page = start_page
     blocked_retries = 0
     old_pages_in_a_row = 0
+    no_in_window_pages_in_a_row = 0
+    seen_tx_ids: set = set()
+    date_calibration: Optional[DateCalibration] = None
     incomplete_reason: Optional[str] = None
+    pages_processed = 0
+    total_extracted = 0
+    total_mapped = 0
     total_added = 0
     total_skipped = 0
+    total_skipped_unmapped = 0
+    total_skipped_no_politician = 0
+    unmatched_politicians: List[str] = []
+    unmatched_politicians_seen = set()
     total_errors = 0
     
     while True:
@@ -1086,15 +1519,31 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                 break
             blocked_retries = 0
 
+            # Calibrate table date shift & browser TZ once per run on the first table page
+            if date_calibration is None and "/trades/" in (html or ""):
+                date_calibration = calibrate_table_dates(html)
+
             # Extract trade data
-            trades = extract_trade_data_from_html(html)
+            if date_calibration is not None:
+                trades = extract_trade_data_from_html(html, calibration=date_calibration)
+            else:
+                trades = extract_trade_data_from_html(html)
 
             if not trades:
                 print(f"✅ No more trades found on page {page} (reached end of data).")
                 break
+
+            check_page_pagination_health(page, trades, seen_tx_ids)
+
+            pages_processed += 1
+            page_extracted = len(trades)
+            total_extracted += page_extracted
             
             # Process the trades
             page_records = []
+            page_mapped = 0
+            page_unmapped = 0
+            page_in_window = 0
             oldest_on_page = None
             newest_on_page = None
             
@@ -1103,8 +1552,12 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                     # Map to schema
                     mapped_record = map_trade_to_schema(trade)
                     if not mapped_record:
+                        page_unmapped += 1
                         total_skipped += 1
+                        total_skipped_unmapped += 1
                         continue
+                    page_mapped += 1
+                    total_mapped += 1
                     
                     # Check transaction date
                     tx_date = datetime.strptime(mapped_record['transaction_date'], "%Y-%m-%d").date()
@@ -1121,12 +1574,25 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                     
                     # Only add records that are after cutoff date (if cutoff is specified)
                     if cutoff_date is None or tx_date >= cutoff_date.date():
+                        page_in_window += 1
                         page_records.append(mapped_record)
                 
                 except Exception as e:
+                    page_unmapped += 1
+                    total_skipped_unmapped += 1
                     total_errors += 1
                     logger.debug(f"Error processing trade: {e}")
                     continue
+
+            logger.info(
+                "Page %d: extracted=%d, mapped=%d, unmapped=%d, in_window=%d",
+                page,
+                page_extracted,
+                page_mapped,
+                page_unmapped,
+                page_in_window,
+            )
+            check_page_mapping_health(page, page_extracted, page_unmapped)
             
             # Deduplicate records within the batch by unique key
             # (politician_id, ticker, transaction_date, amount, type, owner)
@@ -1143,22 +1609,30 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
 
             for record in page_records:
                 politician_name = record.pop("politician", None)
+                bioguide_id = record.pop("bioguide_id", None)
                 company_name = record.pop("company_name", None)
                 ticker = record.get("ticker") or ""
 
                 if company_name and ticker and ticker not in securities_to_upsert:
                     securities_to_upsert[ticker] = company_name
 
-                if not politician_name:
+                if not politician_name and not bioguide_id:
                     skipped_no_politician += 1
                     continue
 
-                politician_meta = lookup_politician_metadata(client, politician_name)
+                politician_meta = lookup_politician_metadata(
+                    client, politician_name or "", bioguide_id=bioguide_id
+                )
                 if not politician_meta:
                     skipped_no_politician += 1
+                    unmatched_label = politician_name or str(bioguide_id)
+                    if unmatched_label and unmatched_label not in unmatched_politicians_seen:
+                        unmatched_politicians_seen.add(unmatched_label)
+                        unmatched_politicians.append(unmatched_label)
                     logger.debug(
-                        "Skipping scraped trade %s / %s (politician not in database)",
+                        "Skipping scraped trade %s (bioguide=%s) / %s (politician not in database)",
                         politician_name,
+                        bioguide_id,
                         ticker,
                     )
                     continue
@@ -1186,7 +1660,13 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                 unique_records.append(record)
 
             page_records = unique_records
+            total_skipped_no_politician += skipped_no_politician
             if skipped_no_politician:
+                logger.info(
+                    "Page %d: skipped %d trades (politician not in DB)",
+                    page,
+                    skipped_no_politician,
+                )
                 print(f"   ⚠️  Skipped {skipped_no_politician} trades (politician not in DB)")
 
             # Upsert securities (Company Names)
@@ -1239,17 +1719,32 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             # *disclosure*, not transaction date, and late filers disclose trades from
             # months or years back -- so stopping on the oldest trade on a page ended an
             # 11-month backfill after ~3 pages (2026-11-03). Use the newest instead.
-            if reached_cutoff(newest_on_page, cutoff_date):
-                old_pages_in_a_row += 1
-                if old_pages_in_a_row >= CUTOFF_STOP_CONSECUTIVE_PAGES:
-                    print(
-                        f"🛑 {old_pages_in_a_row} pages in a row before cutoff "
-                        f"(newest {newest_on_page}). Stopping."
-                    )
-                    break
-                print(f"   Page {page} entirely before cutoff (late filings?); continuing.")
-            else:
-                old_pages_in_a_row = 0
+            # A page with zero mapped trades (newest_on_page is None) must NOT reset the counter.
+            if newest_on_page is not None:
+                if reached_cutoff(newest_on_page, cutoff_date):
+                    old_pages_in_a_row += 1
+                    if old_pages_in_a_row >= CUTOFF_STOP_CONSECUTIVE_PAGES:
+                        print(
+                            f"🛑 {old_pages_in_a_row} pages in a row before cutoff "
+                            f"(newest {newest_on_page}). Stopping."
+                        )
+                        break
+                    print(f"   Page {page} entirely before cutoff (late filings?); continuing.")
+                else:
+                    old_pages_in_a_row = 0
+
+            # Hard stop when months_back is set: stop after 25 consecutive pages with no in-window trade.
+            if cutoff_date is not None:
+                if page_in_window == 0:
+                    no_in_window_pages_in_a_row += 1
+                    if no_in_window_pages_in_a_row >= NO_IN_WINDOW_STOP_CONSECUTIVE_PAGES:
+                        print(
+                            f"🛑 {no_in_window_pages_in_a_row} consecutive pages with no in-window "
+                            f"trade (cutoff {cutoff_date.date()}). Stopping."
+                        )
+                        break
+                else:
+                    no_in_window_pages_in_a_row = 0
             
             # Note: We don't stop when we reach older trades - we want to import historical data
             # The script will continue until it reaches the end of available data
@@ -1265,6 +1760,10 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             # Be polite - add delay between requests
             time.sleep(2)
         
+        except ParserBrokenError as e:
+            print(f"❌ {e}")
+            logger.error("%s", e)
+            raise
         except requests.exceptions.RequestException as e:
             print(f"❌ Network error: {e}")
             break
@@ -1283,6 +1782,18 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
         logger.warning("Congress trade quality overrides failed: %s", quality_err)
         print(f"⚠️  Quality overrides failed: {quality_err}")
 
+    unmatched_suffix = ""
+    if unmatched_politicians:
+        sample = ", ".join(unmatched_politicians[:10])
+        unmatched_suffix = f", unmatched({len(unmatched_politicians)})=[{sample}]"
+    summary_line = (
+        f"SUMMARY: pages={pages_processed}, extracted={total_extracted}, "
+        f"mapped={total_mapped}, inserted={total_added}, "
+        f"skipped_unmapped={total_skipped_unmapped}, "
+        f"skipped_no_politician={total_skipped_no_politician}"
+        f"{unmatched_suffix}"
+    )
+
     print()
     print("=" * 70)
     print("✅ SEEDING COMPLETE")
@@ -1290,6 +1801,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     print(f"Total trades imported: {total_added:,}")
     print(f"Total skipped: {total_skipped:,}")
     print(f"Total errors: {total_errors:,}")
+    print(summary_line)
     if incomplete_reason:
         print(f"⚠️  INCOMPLETE: {incomplete_reason}")
     print()
@@ -1329,7 +1841,10 @@ if __name__ == "__main__":
     )
     
     args = parser.parse_args()
-    ok = seed_congress_trades(months_back=args.months_back, page_size=args.page_size, max_pages=args.max_pages, start_page=args.start_page, skip_recent=args.skip_recent)
+    try:
+        ok = seed_congress_trades(months_back=args.months_back, page_size=args.page_size, max_pages=args.max_pages, start_page=args.start_page, skip_recent=args.skip_recent)
+    except ParserBrokenError:
+        sys.exit(1)
     # Non-zero so scrape_congress_trades_job reports failure instead of "success"
     # when the source blocked us mid-run.
     sys.exit(1 if ok is False else 0)
