@@ -289,6 +289,44 @@ def _resolve_global_alert_policy(supabase_client: Any) -> dict[str, Any]:
     return get_signal_alert_policy(None)
 
 
+def _unique_watchlist_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """De-duplicate watchlist rows by ticker (case-insensitive), keeping first row.
+
+    Rows missing a non-empty string ticker are dropped.
+    """
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        raw_ticker = row.get("ticker") if isinstance(row, dict) else None
+        if not isinstance(raw_ticker, str):
+            continue
+        key = raw_ticker.strip().upper()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    return unique
+
+
+def _needs_ai_explanation(
+    signals: dict[str, Any],
+    ai_explanations: int,
+    ai_lock_holder: Optional[str] = None,
+) -> bool:
+    """Return True when a signal should build ticker_state and generate an AI explanation."""
+    if not AI_EXPLANATION_ENABLED or ai_lock_holder:
+        return False
+    if ai_explanations >= AI_EXPLANATION_MAX_PER_RUN:
+        return False
+    overall_signal = signals.get("overall_signal", "HOLD")
+    confidence = signals.get("confidence", 0.0)
+    fear_level = (signals.get("fear_risk") or {}).get("fear_level", "LOW")
+    return (
+        (overall_signal in AI_EXPLANATION_SIGNALS and confidence >= AI_EXPLANATION_MIN_CONFIDENCE)
+        or fear_level in AI_EXPLANATION_FEAR_LEVELS
+    )
+
+
 def signal_scan_job() -> None:
     """Scan watchlist tickers and generate technical signals.
     
@@ -302,13 +340,18 @@ def signal_scan_job() -> None:
     job_id = 'signal_scan'
     start_time = time.time()
 
-    # Global AI lock (signal job can generate AI explanations)
+    # Global AI lock: signals are pure price math, so always run the scan;
+    # only disable optional AI explanations and ticker_state builds when locked.
+    ai_lock_holder: Optional[str] = None
     try:
         from utils.job_tracking import get_running_ai_job
         running_ai = get_running_ai_job(exclude_job_name=job_id)
         if running_ai:
-            logger.info(f"⏸️  AI lock active: {running_ai} is running. Skipping {job_id}.")
-            return
+            ai_lock_holder = str(running_ai)
+            logger.info(
+                f"⏸️  AI lock active: {ai_lock_holder} is running. "
+                f"AI explanations disabled for this {job_id} run."
+            )
     except Exception as e:
         logger.warning(f"AI lock check failed (continuing): {e}")
     
@@ -343,7 +386,13 @@ def signal_scan_job() -> None:
         data_fetcher = MarketDataFetcher()
         signal_engine = SignalEngine()
         
-        watchlist = get_active_watchlist_rows(supabase_client)
+        raw_watchlist = get_active_watchlist_rows(supabase_client) or []
+        watchlist = _unique_watchlist_rows(raw_watchlist)
+        logger.info(
+            "signal_scan: %d watchlist rows -> %d unique tickers",
+            len(raw_watchlist),
+            len(watchlist),
+        )
         
         if not watchlist:
             logger.warning("No watchlist tickers found")
@@ -468,12 +517,10 @@ def signal_scan_job() -> None:
 
                 # Build cross-source ticker state (best-effort, only for AI candidates)
                 ticker_state = None
-                overall_signal = signals.get('overall_signal', 'HOLD')
-                confidence = signals.get('confidence', 0.0)
-                fear_level = signals.get('fear_risk', {}).get('fear_level', 'LOW')
-                needs_ai = AI_EXPLANATION_ENABLED and ai_explanations < AI_EXPLANATION_MAX_PER_RUN and (
-                    (overall_signal in AI_EXPLANATION_SIGNALS and confidence >= AI_EXPLANATION_MIN_CONFIDENCE)
-                    or fear_level in AI_EXPLANATION_FEAR_LEVELS
+                needs_ai = _needs_ai_explanation(
+                    signals,
+                    ai_explanations=ai_explanations,
+                    ai_lock_holder=ai_lock_holder,
                 )
                 if needs_ai:
                     try:
@@ -574,6 +621,8 @@ def signal_scan_job() -> None:
             f"Processed {processed} tickers, {errors} errors, {alerts_sent} alerts, "
             f"{ai_explanations} AI notes, {stances_recorded} stance changes"
         )
+        if ai_lock_holder:
+            message += f", AI notes skipped (lock: {ai_lock_holder})"
         
         try:
             log_job_execution(job_id, True, message, duration_ms)
