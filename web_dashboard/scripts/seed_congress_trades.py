@@ -319,6 +319,9 @@ def parse_table_date(
 
     # Strip leading HH:MM time if present alongside a date
     no_time = re.sub(r"^\d{1,2}:\d{2}\s*", "", cleaned).strip()
+    # capitoltrades writes September as "Sept" ("30 Sept 2026"), which %b does not accept.
+    no_time = re.sub(r"\bSept\b", "Sep", no_time, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bSept\b", "Sep", cleaned, flags=re.IGNORECASE)
 
     for candidate in (no_time, cleaned):
         for fmt in ("%d %b %Y", "%d %B %Y", "%b %d %Y", "%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):

@@ -1184,7 +1184,7 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
             
             # Log significant lines to main logger immediately
             if clean_line:
-                if any(x in clean_line for x in ["✅", "❌", "⚠️", "SUMMARY:", "parser broken:", "pagination broken:", "date calibration", "Total added", "Total skipped", "Total errors", "Completed", "Traceback", "Error"]):
+                if any(x in clean_line for x in ["✅", "❌", "⚠️", "WARNING", "SUMMARY:", "parser broken:", "pagination broken:", "date calibration", "Total added", "Total skipped", "Total errors", "Completed", "Traceback", "Error"]):
                     logger.info(f"   [Script] {clean_line}")
                 # Log progress every 60 seconds regardless of content
                 elif time.time() - last_log_time > 60:

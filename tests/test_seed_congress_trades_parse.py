@@ -651,3 +651,10 @@ def test_has_trade_rows_ignores_navigation_links(seed) -> None:
     assert seed.is_tableless_page(nav_only) is True
     assert seed.has_trade_rows(with_row) is True
     assert seed.is_tableless_page(with_row) is False
+
+
+def test_parse_table_date_accepts_sept(seed) -> None:
+    # Production page 15 (2026-12-16): every September traded date failed to parse.
+    assert seed.parse_table_date("30 Sept | 2026") == "2026-09-30"
+    assert seed.parse_table_date("8 Sept 2026") == "2026-09-08"
+    assert seed.parse_table_date("6 Oct | 2026") == "2026-10-06"
