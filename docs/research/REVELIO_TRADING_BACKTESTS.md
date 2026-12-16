@@ -289,3 +289,73 @@ small next to market noise, not because the code is broken.
 **S&P 500 data caveat.** `make_sp500.py` uses membership from github.com/fja05680/sp500 (MIT) and yfinance
 prices, which do not include delisted symbols. Coverage of members is 65% in 2011, 82% in 2019 and 97% in
 2026. Bought-out and bankrupt companies are missing, mostly in the early years.
+
+## Congress trades and ETF holdings: event studies (2026-12-15)
+
+Design from GPT-6.3 Astra (asked as an oracle; ~1% of the monthly Cursor budget), implemented by Gemini 4 Neon,
+reviewed here. Scripts: `research/backtest/event_study.py` (engine), `congress_study.py`, `etf_study.py`,
+`make_event_prices.py`. Data: a read-only export of production (`data/prod/`, gitignored).
+
+**Method.** Each trade or holdings change is an event. Entry is at the close of the first session after it
+became public (disclosure date + 1 day; ETF file date + 1 day). Returns run 20 sessions (primary) and 5
+(secondary). Abnormal return = the stock's daily return minus beta × SPY, with beta estimated on the 252
+sessions before the trade (no look-ahead). Inference: daily residuals of all open events are summed by
+calendar day and the calendar is block-bootstrapped (40-day blocks), so overlapping trades and shared market
+shocks are not counted as independent. With very few events (under ~10) the interval is degenerate and
+means nothing.
+
+### Congress (House and Senate, stock trades by self/spouse/joint, 2023-01 to 2026-10)
+
+59k rows → 13,331 events after the filters, lot collapse and a 28-day cooldown (5,924 purchases,
+6,966 sales with prices). Hypotheses were fixed before the run:
+
+| Test | n | 20-day abnormal return | 95% CI |
+|---|---|---|---|
+| H1: the member picked by a rule frozen on 2025 data, purchases Jan–Oct 2026 | 5 | −3.2% | too few to judge |
+| H2: purchases reported within 7 days minus those reported after 30+ days | 68 vs 2,294 | +0.22 pts | −1.8 to +2.2 |
+| H3: purchases ≥ $15,001 minus smaller ones | 1,225 vs 4,383 | +0.08 pts | −0.6 to +0.9 |
+| Sales (negative = they avoided losses) | 6,966 | −0.10% | −0.7 to +0.4 |
+| Suspicion score: top fifth minus bottom fifth (granite3.3:8b, 2025–26 purchases) | 217 vs 167 | +0.98 pts | −0.9 to +3.7 |
+
+- **The selection rule** (≥12 purchases on ≥6 dates in 2025, one in Q4, ≤50 tickers, median lag ≤21 days)
+  left only Shelley Moore Capito, with 5 holdout purchases. Nobody else trades often, concentrated and
+  promptly enough. The rule stays frozen for a genuine forward test.
+- **Nothing reaches significance.** This matches the literature: congressional outperformance found in
+  early studies has not held up once trades are dated by when the public could see them.
+- **The suspicion score points the right way but is untested in practice.** Only 401 of the 2025–26
+  purchases have a granite score (granite mostly scored Trump's and Khanna's trades). Its within-politician
+  slope is ~0. It is worth logging prospectively with one fixed model.
+
+### ETF holdings (2026-01 to 2026-12, 11 months)
+
+Fund flows were removed by dividing each holding's share change by that day's median change across the
+fund. Decisions = adds or trims of more than 5% that are at least 0.1% of the fund, plus new positions and
+exits. ARK funds are pooled; index and thematic funds are controls.
+
+| Group | n | 20-day abnormal return | 95% CI |
+|---|---|---|---|
+| ARK buys (adds + new positions) | 216 | −1.2% | −3.1 to +0.7 |
+| ARK sells | 202 | +0.3% | −1.5 to +3.7 |
+| ARK new positions only | 27 | −0.8% | −4.0 to +4.0 |
+| Controls: buys | 785 | −0.5% | −3.3 to +2.4 |
+| Controls: sells | 719 | −1.8% | −4.1 to −0.1 |
+
+- **Following ARK's buys did not pay** over these 11 months. If anything, they lagged.
+- **The control funds' sells** (stocks leaving index and thematic funds) are the only interval excluding
+  zero. With about 20 intervals across these two studies, one that barely excludes zero is expected by
+  chance, so treat it as a lead to retest, not a finding.
+- **The detectable effect is about 2–3 points per trade over 20 days** (standard error ~1%). Eleven months
+  cannot show modest skill.
+
+### Data problems found on the way (production)
+
+1. **Congress collection is thin since October 2026.** The hourly fetch uses FMP's free API, which returns
+   only the newest 10 trades per chamber per call. The large volumes before came from the manual scraper
+   (`scrape_congress_trades`), which has not run since about October.
+2. **Trump's 22.5k executive-branch trades have disclosure_date = transaction_date.** His real filings
+   come weeks or months later. Anything that treats his trades as public on the trade day is using
+   information nobody had. He is excluded here, and not worth following anyway.
+3. **Suspicion scores come from 12 different models** with different average levels. Only scores from
+   one model are comparable; the studies use granite3.3:8b only.
+4. **`etf_holdings_log.market_value` is null on every row.** Weights and shares are logged, values are not.
+5. **The signal scan skipped Mondays and scored each ticker 3 times.** Fixed in `c9e7eb32`.
