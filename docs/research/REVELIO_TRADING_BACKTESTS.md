@@ -161,7 +161,7 @@ fundamentals exist; the engine treats that as a neutral 0.5.
   SPY's, and the **spread**: the label's average minus the average of all stocks that day. The t-stat uses
   one spread every 20 trading days, so the 20-day windows don't overlap.
 
-### The labels carry no measurable information
+### No large edge in the labels (see "Test power" below for what that rules out)
 
 | Universe | Label | Share of days | Next 20 days vs SPY | Spread vs all stocks | t |
 |---|---|---|---|---|---|
@@ -237,8 +237,8 @@ list, 2019–2026).
   (t −2.3). On the holdout it **reversed** to +0.45 (t +2.4). That is noise, not a signal.
 - Re-ranking momentum by percentile does nothing (top decile −0.10, t −0.1). The fear and risk buckets
   lean negative in discovery (t −0.8 to −1.4) but never reach significance.
-- **Conclusion:** the price-based components carry no usable information about large caps' next 20 days.
-  Retuning thresholds would only make useless rules fire more often.
+- **Conclusion:** none of the price-based components showed an edge this test can detect (see "Test
+  power" below: roughly 11%+ a year). Retuning thresholds is not a way to find a small edge either.
 
 ### Production change: the labels now score themselves
 
@@ -247,3 +247,45 @@ SELL → BEARISH; WATCH and HOLD are kept only to end an episode). `jobs_stance_
 directional ones against each ticker's benchmark at 7/30/90 days, on the real watchlist (micro caps
 included, which this backtest did not cover). Confidence is stored in metadata, not as the dedupe key, so
 its nightly drift does not write a row per ticker per day.
+
+## Test power: what these tests can and cannot see (2026-12-15)
+
+A result of "no edge" only means something if the test could have seen one. It mostly could not.
+
+**The dashboard labels.** Over 20-day windows, the spread between BUY stocks and all stocks has a standard
+error of 0.42% (2010 list) and 0.53% (2015 list). So the test only rules out a BUY edge above about
+**11–13% a year**. SELL fired on 6–8 independent dates, so its test rules out only an edge above about
+50–60% a year: it was effectively untested. The labels did not show a large edge. A small one could still
+exist.
+
+**12-1 momentum** (`momentum_core.py`, `momentum_study.py`). This is the best-documented price signal in
+finance: hold last year's winners, skipping the last month. It showed nothing:
+- 50-stock lists: top minus bottom +0.18%/month (t +0.4) in 2011–2018, −0.06% (t −0.1) in 2019–2026.
+- Point-in-time S&P 500 members (`make_sp500.py`): −0.06%/month (t −0.2) and −0.06% (t −0.1).
+
+This fits published work, which finds US large-cap momentum weak since 2009. It is still not proof of
+absence, because of the next point.
+
+**Why more stocks did not help** (`power_check.py`). Momentum's monthly top-minus-bottom spread swings by
+about 6% whether the universe is 50 or 500 stocks. A real signal tends to pick stocks that move together
+(say, all of tech in 2020), so the noise does not average away. With 8 years of monthly data, a signal
+like that must be worth about **15% a year** to reach t = 2. Published factor premia are a few percent a
+year, which is why academic studies use 50–90 years of data.
+
+**The bench itself works.** A planted signal (the future return plus noise) worth 8% a year was found at
+t +5.0, and one worth 14% a year at t +7.3. When a test here shows nothing, it is because the effect is
+small next to market noise, not because the code is broken.
+
+**What follows for this project:**
+- **Only large edges can be confirmed** from 2011–2026 data on US large caps. Treat "no edge found" as "no
+  large edge".
+- **To see smaller effects, remove common noise.** Compare a stock with its own sector, or with what its
+  market beta predicts, instead of with all stocks. That can cut the noise several-fold. It is the next
+  improvement for the bench.
+- **The same limit applies to live scoring.** `jobs_stance_outcomes.py` will need many independent calls
+  before any source's record means anything. A track record should show its uncertainty (a standard error,
+  or "not enough calls yet"), not just an average.
+
+**S&P 500 data caveat.** `make_sp500.py` uses membership from github.com/fja05680/sp500 (MIT) and yfinance
+prices, which do not include delisted symbols. Coverage of members is 65% in 2011, 82% in 2019 and 97% in
+2026. Bought-out and bankrupt companies are missing, mostly in the early years.

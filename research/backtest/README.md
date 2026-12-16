@@ -13,6 +13,10 @@ nothing imports this folder. Findings: `docs/research/REVELIO_TRADING_BACKTESTS.
 | `signals_core.py` | Follows the dashboard's real `SignalEngine` labels as a weekly portfolio. |
 | `signal_cache.py` | Runs `SignalEngine` on every stock for every day (126-bar window, as production does) → `results/signals_<u>.parquet`; `--verify` checks for look-ahead. |
 | `label_study.py` | Do the labels predict the next 5/20/60 days against SPY and against all stocks that day? |
+| `momentum_core.py`, `momentum_study.py` | 12-1 momentum as a portfolio strategy, and as a signal study (`sp500` = point-in-time S&P 500). |
+| `make_sp500.py` | Point-in-time S&P 500 membership (github.com/fja05680/sp500, MIT) plus yfinance prices; prints coverage. |
+| `power_check.py` | How big an effect the tests can detect, plus a planted-signal check of the bench itself. |
+| `recalibrate.py` | Searches for a working rule on 2011-2018 and tests it once on 2019-2026. |
 | `run_all.py` | Writes every variant into `strategies/`, runs them all, prints the table (`results/table.txt`). |
 | `trade_edge.py` | Per-trade return against SPY over the same days. Use this instead of the win rate. |
 
