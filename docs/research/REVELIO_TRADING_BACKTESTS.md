@@ -359,3 +359,19 @@ exits. ARK funds are pooled; index and thematic funds are controls.
    one model are comparable; the studies use granite3.3:8b only.
 4. **`etf_holdings_log.market_value` is null on every row.** Weights and shares are logged, values are not.
 5. **The signal scan skipped Mondays and scored each ticker 3 times.** Fixed in `c9e7eb32`.
+
+### Congress scraper outage and repair (2026-12-16)
+
+- **Broken from about 2026-11-03 to 2026-12-16.** capitoltrades changed its pages: trade data moved into an
+  HTML table (100 rows per page). The embedded Next.js data now holds only a repeating 12-trade "latest"
+  widget, which uses `$<id>` references. The old parser mapped 1 trade in 12 and never stopped.
+- **Fixed in `e048d692`, `d43deb6e`, `a47a87b4`, `edf226b0`.** The table is now the source. Dates are
+  self-calibrated: the table renders in the scraping browser's time zone, which put traded dates one day
+  early and "Today" one day late. Bonds are skipped without failing. Pages served without a table are
+  retried, then re-fetched in 25-row pieces. "Sept" dates parse. The run fails loudly instead of looping.
+  It now runs daily at 04:30 PT with months_back=1.
+- **Backfill so far:** disclosures for November went from 79 to 214 and for December from 32 to 450.
+  Pages 15 and up (September trades disclosed in October and November) are not collected yet. After four
+  runs in 75 minutes the site served pages without tables (probably throttling). To finish, run once by
+  hand after a cool-down with `start_page=15, months_back=3`.
+- **The event studies above used data through October 2026**, which the outage does not affect.
