@@ -186,3 +186,58 @@ def test_fetch_recent_swallows_missing_table():
     pg = MagicMock()
     pg.execute_query.side_effect = Exception("relation does not exist")
     assert fetch_recent_confluence_events(pg) == []
+
+
+def test_congress_purchase_tickers_uses_disclosure_date_and_skips_executive():
+    import types
+    from web_dashboard.confluence_service import _fetch_congress_purchase_tickers
+
+    class _RecordingQuery:
+        def __init__(self, rows):
+            self._rows = rows
+            self.selected = None
+            self.neqs = []
+            self.gtes = []
+            self.orders = []
+
+        def select(self, cols):
+            self.selected = cols
+            return self
+
+        def eq(self, *_a):
+            return self
+
+        def neq(self, col, val):
+            self.neqs.append((col, val))
+            return self
+
+        def gte(self, col, val):
+            self.gtes.append((col, val))
+            return self
+
+        def order(self, col, desc=False):
+            self.orders.append((col, desc))
+            return self
+
+        def in_(self, *_a):
+            return self
+
+        def execute(self):
+            return types.SimpleNamespace(data=self._rows)
+
+    query = _RecordingQuery(
+        [
+            {"ticker": "LATE", "disclosure_date": "2026-06-15", "chamber": "House"},
+            {"ticker": "EXEC", "disclosure_date": "2026-06-15", "chamber": "Executive"},
+        ]
+    )
+    client = types.SimpleNamespace(supabase=types.SimpleNamespace(table=lambda _n: query))
+
+    found = _fetch_congress_purchase_tickers(client, {"LATE", "EXEC"}, window_days=14)
+
+    assert found == {"LATE"}
+    assert "disclosure_date" in query.selected
+    assert ("chamber", "Executive") in query.neqs
+    assert any(col == "disclosure_date" for col, _ in query.gtes)
+    assert not any(col == "transaction_date" for col, _ in query.gtes)
+    assert query.orders[0] == ("disclosure_date", True)

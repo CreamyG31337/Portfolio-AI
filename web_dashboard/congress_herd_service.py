@@ -33,12 +33,14 @@ def fetch_recent_congress_buys(
         page = (
             supabase_client.supabase.table("congress_trades_enriched")
             .select(
-                "politician_id,ticker,politician,party,chamber,transaction_date,amount,type"
+                "politician_id,ticker,politician,party,chamber,"
+                "transaction_date,disclosure_date,amount,type"
             )
             .eq("type", "Purchase")
             .neq("quality_status", "garbage")
-            .gte("transaction_date", cutoff)
-            .order("transaction_date", desc=True)
+            .neq("chamber", "Executive")
+            .gte("disclosure_date", cutoff)
+            .order("disclosure_date", desc=True)
             .order("id")
             .range(offset, offset + _PAGE_SIZE - 1)
             .execute()
@@ -65,6 +67,8 @@ def detect_herd_buys(
 
     by_ticker: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if str(row.get("chamber") or "").strip().lower() == "executive":
+            continue
         ticker = str(row.get("ticker") or "").upper().strip()
         politician_id = row.get("politician_id")
         if ticker in _JUNK_TICKERS or politician_id is None:
@@ -72,7 +76,7 @@ def detect_herd_buys(
         pid = str(politician_id)
         bucket = by_ticker.setdefault(
             ticker,
-            {"politicians": {}, "buy_count": 0, "latest_buy": None},
+            {"politicians": {}, "buy_count": 0, "latest_buy": None, "latest_disclosure": None},
         )
         bucket["buy_count"] += 1
         info = bucket["politicians"].setdefault(
@@ -84,6 +88,7 @@ def detect_herd_buys(
                 "chamber": row.get("chamber"),
                 "buy_count": 0,
                 "latest_buy": None,
+                "latest_disclosure": None,
             },
         )
         info["buy_count"] += 1
@@ -94,6 +99,13 @@ def detect_herd_buys(
                 bucket["latest_buy"] = tx_s
             if info["latest_buy"] is None or tx_s > str(info["latest_buy"]):
                 info["latest_buy"] = tx_s
+        disc_date = row.get("disclosure_date")
+        if disc_date:
+            disc_s = str(disc_date)
+            if bucket["latest_disclosure"] is None or disc_s > str(bucket["latest_disclosure"]):
+                bucket["latest_disclosure"] = disc_s
+            if info["latest_disclosure"] is None or disc_s > str(info["latest_disclosure"]):
+                info["latest_disclosure"] = disc_s
 
     herds: list[dict[str, Any]] = []
     for ticker, bucket in by_ticker.items():
@@ -102,7 +114,10 @@ def detect_herd_buys(
             continue
         top_politicians = sorted(
             politicians.values(),
-            key=lambda p: (p.get("buy_count") or 0, p.get("latest_buy") or ""),
+            key=lambda p: (
+                p.get("buy_count") or 0,
+                p.get("latest_disclosure") or p.get("latest_buy") or "",
+            ),
             reverse=True,
         )
         herds.append({
@@ -110,6 +125,7 @@ def detect_herd_buys(
             "politician_count": len(politicians),
             "buy_count": bucket["buy_count"],
             "latest_buy": bucket["latest_buy"],
+            "latest_disclosure": bucket["latest_disclosure"],
             "politicians": top_politicians[:5],
             "held": ticker in held,
             "watched": ticker in watched,

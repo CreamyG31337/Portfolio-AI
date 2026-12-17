@@ -181,14 +181,18 @@ def _fetch_congress_purchase_tickers(
             batch = ticker_list[i : i + 100]
             res = (
                 supabase_client.supabase.table("congress_trades_enriched")
-                .select("ticker")
+                .select("ticker,disclosure_date,chamber")
                 .eq("type", "Purchase")
                 .neq("quality_status", "garbage")
-                .gte("transaction_date", cutoff)
+                .neq("chamber", "Executive")
+                .gte("disclosure_date", cutoff)
+                .order("disclosure_date", desc=True)
                 .in_("ticker", batch)
                 .execute()
             )
             for row in res.data or []:
+                if str(row.get("chamber") or "").strip().lower() == "executive":
+                    continue
                 t = str(row.get("ticker") or "").upper()
                 if t:
                     found.add(t)

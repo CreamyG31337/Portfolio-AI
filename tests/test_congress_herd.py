@@ -16,8 +16,9 @@ def _buy(
     *,
     name: str | None = None,
     tx_date: str = "2026-06-01",
+    disclosure_date: str | None = None,
     party: str = "D",
-    chamber: str = "house",
+    chamber: str = "House",
 ) -> dict:
     return {
         "politician_id": politician_id,
@@ -26,6 +27,7 @@ def _buy(
         "party": party,
         "chamber": chamber,
         "transaction_date": tx_date,
+        "disclosure_date": disclosure_date or tx_date,
         "amount": "$1,001 - $15,000",
         "type": "Purchase",
     }
@@ -156,3 +158,68 @@ def test_record_congress_herd_stances_empty(
     stats = record_congress_herd_stances(MagicMock(), MagicMock())
     assert stats == {"herds": 0, "stances_written": 0}
     mock_stance.assert_not_called()
+
+
+def test_detect_ignores_executive_rows():
+    rows = [
+        _buy("NVDA", "p1", chamber="House"),
+        _buy("NVDA", "p2", chamber="Executive"),
+        _buy("AAPL", "p3", chamber="Senate"),
+        _buy("AAPL", "p4", chamber="House"),
+    ]
+    herds = detect_herd_buys(rows, min_politicians=2)
+    assert [h["ticker"] for h in herds] == ["AAPL"]
+
+
+def test_fetch_recent_congress_buys_filters_on_disclosure_date_and_excludes_executive():
+    class _RecordingQuery:
+        def __init__(self, rows):
+            self._rows = rows
+            self.selected = None
+            self.neqs = []
+            self.gtes = []
+            self.orders = []
+
+        def select(self, cols, *_a, **_k):
+            self.selected = cols
+            return self
+
+        def eq(self, *_a, **_k):
+            return self
+
+        def neq(self, col, val):
+            self.neqs.append((col, val))
+            return self
+
+        def gte(self, col, val):
+            self.gtes.append((col, val))
+            return self
+
+        def order(self, col, desc=False):
+            self.orders.append((col, desc))
+            return self
+
+        def range(self, *_a):
+            return self
+
+        def execute(self):
+            return types.SimpleNamespace(data=self._rows)
+
+    query = _RecordingQuery(
+        [
+            # Late disclosure: traded 60 days ago, disclosed today.
+            _buy("LATE", "p1", tx_date="2026-04-01", disclosure_date="2026-06-15"),
+        ]
+    )
+    client = types.SimpleNamespace(supabase=types.SimpleNamespace(table=lambda _n: query))
+
+    fetched = fetch_recent_congress_buys(client, days=30)
+
+    assert len(fetched) == 1
+    assert fetched[0]["transaction_date"] == "2026-04-01"
+    assert fetched[0]["disclosure_date"] == "2026-06-15"
+    assert "disclosure_date" in query.selected
+    assert ("chamber", "Executive") in query.neqs
+    assert any(col == "disclosure_date" for col, _ in query.gtes)
+    assert not any(col == "transaction_date" for col, _ in query.gtes)
+    assert query.orders[0] == ("disclosure_date", True)

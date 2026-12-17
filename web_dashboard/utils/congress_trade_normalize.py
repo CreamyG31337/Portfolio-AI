@@ -84,11 +84,22 @@ def normalize_trade_type(tx_type: Any, *, default: str = "Purchase") -> str:
     return default
 
 
+# Canonical US class-share form is dot notation (e.g. BRK.B), matching `securities`
+# (e.g. CWEN.A) and portfolio CSVs; Yahoo Finance's dash form is generated only at
+# the yfinance boundary (see ticker_utils._get_yfinance_ticker_candidates).
+# Only match a single '/' or '-' between letters so exchange suffixes (.TO, .V, .CN)
+# and already-dotted forms stay untouched.
+_CLASS_SHARE_ALT_RE = re.compile(r"^([A-Z]+)[/-]([A-Z])$")
+
+
 def normalize_ticker(ticker: Any) -> str:
-    """Uppercase ticker for stable unique-key matching."""
+    """Uppercase ticker and canonicalize US class-share separators to dot form."""
     if ticker is None:
         return ""
-    return str(ticker).strip().upper()
+    text = str(ticker).strip().upper()
+    if not text:
+        return ""
+    return _CLASS_SHARE_ALT_RE.sub(r"\1.\2", text)
 
 
 def congress_trade_dedupe_key(

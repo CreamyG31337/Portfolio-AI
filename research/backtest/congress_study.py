@@ -40,6 +40,7 @@ HOLDOUT_START = pd.Timestamp("2026-01-01")
 HOLDOUT_END = pd.Timestamp("2026-10-31")
 CONFLICT_START = pd.Timestamp("2025-01-01")
 CONFLICT_END = pd.Timestamp("2026-10-31")
+LATE_FILING_DAYS = 45
 
 _FIRST_NUM_RE = re.compile(r"(\d[\d,]*)")
 
@@ -190,6 +191,7 @@ def attach_residuals(
             "amount_lb": row.amount_lb,
             "min_lag": row.min_lag,
             "median_lag": row.median_lag,
+            "late_filing": bool(row.late_filing),
             "granite_conflict_score": row.granite_conflict_score,
             **res,
         }
@@ -308,6 +310,8 @@ def main() -> None:
 
     df["amount_lb"] = df["amount"].map(parse_amount_lower_bound)
     df["lag"] = (df["disclosure_date"] - df["transaction_date"]).dt.days
+    df["late_filing"] = df["lag"] > LATE_FILING_DAYS
+    out(f"  Late filings (lag > {LATE_FILING_DAYS}d):                 {int(df['late_filing'].sum()):7d}")
 
     # 6 (joined before step 2). Granite conflict score
     ca = load_granite_scores(ANALYSIS_CSV)
@@ -339,6 +343,7 @@ def main() -> None:
             granite_conflict_score=("granite_conflict_score", "mean"),
             min_lag=("lag", "min"),
             median_lag=("lag", "median"),
+            late_filing=("late_filing", "any"),
             transaction_date=("transaction_date", "min"),
         )
     )
@@ -498,7 +503,18 @@ def main() -> None:
         out(_fmt_boot("Sales (20d resid)", s_all_20, calendar_bootstrap(s_all_20)))
         out(_fmt_boot("Sales (5d resid)", s_all_5, calendar_bootstrap(s_all_5)))
 
-    _run_suite("6. PRIMARY RESULTS (entry = disclosure_date + 1 day)", ev_20_d1, ev_5_d1)
+    _run_suite(
+        "6. PRIMARY RESULTS — ALL FILINGS (entry = disclosure_date + 1 day)",
+        ev_20_d1,
+        ev_5_d1,
+    )
+    ev_20_d1_timely = [e for e in ev_20_d1 if not e["late_filing"]]
+    ev_5_d1_timely = [e for e in ev_5_d1 if not e["late_filing"]]
+    _run_suite(
+        f"6b. PRIMARY RESULTS — EXCLUDING LATE FILINGS (lag <= {LATE_FILING_DAYS}d, entry = disclosure_date + 1 day)",
+        ev_20_d1_timely,
+        ev_5_d1_timely,
+    )
 
     out("\n7. CONFLICT SCORE ANALYSIS (secondary, H=20, entry = disclosure_date + 1 day)")
     for line in run_conflict_score_analysis(ev_20_d1):

@@ -28,8 +28,8 @@ from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime, timedelta
 import pandas as pd
 
-# Fix Windows console encoding
-if sys.platform == 'win32':
+# Fix Windows console encoding when executed directly (avoid wrapping pytest capture streams)
+if sys.platform == 'win32' and __name__ == '__main__':
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
@@ -503,34 +503,79 @@ def prefetch_securities_batch(client: SupabaseClient, tickers: List[str]) -> Non
     logger.debug(f"Prefetched securities for {len(uncached_tickers)} tickers")
 
 
-def prefetch_politician_committees(client: SupabaseClient, politician_name: str) -> None:
-    """Prefetch politician and committee data for a single politician in optimized queries.
-    
-    This populates the module-level _politician_cache.
-    """
-    if politician_name in _politician_cache:
-        return
-    
-    try:
-        # Find the politician
-        politician_result = client.supabase.table("politicians")\
-            .select("id, name")\
-            .ilike("name", f"%{politician_name}%")\
-            .limit(1)\
-            .execute()
-        
-        if not politician_result.data:
-            _politician_cache[politician_name] = {
-                'id': None,
-                'committees_str': f'Unknown (politician "{politician_name}" not found in database)'
+_LEADERSHIP_NAMES = ("Pelosi", "Mike Johnson", "Speaker Johnson")
+
+
+def _politician_cache_key(politician_name: str, politician_id: Optional[int] = None) -> str:
+    if politician_id is not None:
+        return f"id:{int(politician_id)}"
+    return f"name:{politician_name.strip().lower()}"
+
+
+def _escape_ilike_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _format_committees(assignments: List[Dict[str, Any]], politician_name: str) -> str:
+    if assignments:
+        committees_list = []
+        for assignment in assignments:
+            committee = assignment.get("committees") or {}
+            committee_name = committee.get("name", "Unknown")
+            target_sectors = committee.get("target_sectors") or []
+            title = assignment.get("title", "Member")
+
+            sectors_str = ", ".join(target_sectors) if target_sectors else "None"
+            title_str = f" ({title})" if title else ""
+            committees_list.append(f"{committee_name}{title_str} - Sectors: {sectors_str}")
+
+        committees_str = "; ".join(committees_list)
+    else:
+        committees_str = "None"
+
+    # Leadership Fix: Explicitly add Leadership context for known high-profile members
+    # (Nancy Pelosi, Mike Johnson often show up with no committees)
+    if any(ln.lower() in politician_name.lower() for ln in _LEADERSHIP_NAMES):
+        if committees_str == "None":
+            committees_str = "Leadership"
+        else:
+            committees_str = f"Leadership; {committees_str}"
+
+    return committees_str
+
+
+def _fetch_politician_committees(
+    client: SupabaseClient,
+    politician_name: str,
+    politician_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resolve committee assignments by politician_id, falling back to exact CI name match."""
+    resolved_id = int(politician_id) if politician_id is not None else None
+    if resolved_id is None:
+        cleaned_name = politician_name.strip()
+        if not cleaned_name:
+            return {
+                "id": None,
+                "committees_str": 'Unknown (politician "" not found in database)',
             }
-            return
-        
-        politician_id = politician_result.data[0]['id']
-        
-        # Get all committee assignments
-        assignments_result = client.supabase.table("committee_assignments")\
-            .select("""
+        politician_result = (
+            client.supabase.table("politicians")
+            .select("id, name")
+            .ilike("name", _escape_ilike_literal(cleaned_name))
+            .limit(1)
+            .execute()
+        )
+        if not politician_result.data:
+            return {
+                "id": None,
+                "committees_str": f'Unknown (politician "{politician_name}" not found in database)',
+            }
+        resolved_id = politician_result.data[0]["id"]
+
+    assignments_result = (
+        client.supabase.table("committee_assignments")
+        .select(
+            """
                 committee_id,
                 rank,
                 title,
@@ -538,46 +583,41 @@ def prefetch_politician_committees(client: SupabaseClient, politician_name: str)
                     name,
                     target_sectors
                 )
-            """)\
-            .eq("politician_id", politician_id)\
-            .execute()
-        
-        if assignments_result.data:
-            committees_list = []
-            for assignment in assignments_result.data:
-                committee = assignment.get('committees', {})
-                committee_name = committee.get('name', 'Unknown')
-                target_sectors = committee.get('target_sectors', [])
-                title = assignment.get('title', 'Member')
-                
-                sectors_str = ', '.join(target_sectors) if target_sectors else 'None'
-                title_str = f" ({title})" if title else ""
-                committees_list.append(f"{committee_name}{title_str} - Sectors: {sectors_str}")
-            
-            committees_str = '; '.join(committees_list)
-        else:
-            committees_str = 'None'
-        
-        # Leadership Fix
-        leadership_names = ["Pelosi", "Mike Johnson", "Speaker Johnson"]
-        if any(ln.lower() in politician_name.lower() for ln in leadership_names):
-            if committees_str == 'None':
-                committees_str = "Leadership"
-            else:
-                committees_str = f"Leadership; {committees_str}"
-        
-        _politician_cache[politician_name] = {
-            'id': politician_id,
-            'committees_str': committees_str
-        }
-        
-        logger.debug(f"Prefetched committees for {politician_name}")
-        
+            """
+        )
+        .eq("politician_id", resolved_id)
+        .execute()
+    )
+    committees_str = _format_committees(assignments_result.data or [], politician_name)
+    return {
+        "id": resolved_id,
+        "committees_str": committees_str,
+    }
+
+
+def prefetch_politician_committees(
+    client: SupabaseClient,
+    politician_name: str,
+    politician_id: Optional[int] = None,
+) -> None:
+    """Prefetch politician and committee data for a single politician.
+
+    Populates the module-level _politician_cache, keyed by politician_id when available.
+    """
+    cache_key = _politician_cache_key(politician_name, politician_id)
+    if cache_key in _politician_cache:
+        return
+
+    try:
+        _politician_cache[cache_key] = _fetch_politician_committees(
+            client, politician_name, politician_id=politician_id
+        )
+        logger.debug(f"Prefetched committees for {politician_name} ({cache_key})")
     except Exception as e:
         logger.warning(f"Failed to prefetch politician data for {politician_name}: {e}")
-        _politician_cache[politician_name] = {
-            'id': None,
-            'committees_str': 'Error fetching committee data'
+        _politician_cache[cache_key] = {
+            "id": None,
+            "committees_str": "Error fetching committee data",
         }
 
 def get_trade_context(client: SupabaseClient, trade: Dict[str, Any], use_cache: bool = True) -> Dict[str, Any]:
@@ -645,77 +685,21 @@ def get_trade_context(client: SupabaseClient, trade: Dict[str, Any], use_cache: 
     
     # Fetch committee assignments for this politician (with caching)
     try:
-        if use_cache and politician_name in _politician_cache:
-            # Use cached committees string
-            context['committees'] = _politician_cache[politician_name]['committees_str']
+        politician_id = trade.get("politician_id")
+        cache_key = _politician_cache_key(politician_name, politician_id)
+        if use_cache and cache_key in _politician_cache:
+            context["committees"] = _politician_cache[cache_key]["committees_str"]
         else:
-            # First, find the politician by name (fuzzy match - try exact first, then partial)
-            politician_result = client.supabase.table("politicians")\
-                .select("id, name")\
-                .ilike("name", f"%{politician_name}%")\
-                .limit(1)\
-                .execute()
-            
-            if politician_result.data:
-                politician_id = politician_result.data[0]['id']
-                
-                # Get all committee assignments for this politician
-                assignments_result = client.supabase.table("committee_assignments")\
-                    .select("""
-                        committee_id,
-                        rank,
-                        title,
-                        committees (
-                            name,
-                            target_sectors
-                        )
-                    """)\
-                    .eq("politician_id", politician_id)\
-                    .execute()
-                
-                if assignments_result.data:
-                    committees_list = []
-                    for assignment in assignments_result.data:
-                        committee = assignment.get('committees', {})
-                        committee_name = committee.get('name', 'Unknown')
-                        target_sectors = committee.get('target_sectors', [])
-                        rank = assignment.get('rank')
-                        title = assignment.get('title', 'Member')
-                        
-                        # Format: "House Committee on Armed Services (Chairman) - Defense, Aerospace"
-                        sectors_str = ', '.join(target_sectors) if target_sectors else 'None'
-                        title_str = f" ({title})" if title else ""
-                        committees_list.append(f"{committee_name}{title_str} - Sectors: {sectors_str}")
-                    
-                    committees_str = '; '.join(committees_list)
-                else:
-                    committees_str = 'None'
-                
-                # Leadership Fix: Explicitly add Leadership context for known high-profile members
-                # (Nancy Pelosi, Mike Johnson often show up with no committees)
-                leadership_names = ["Pelosi", "Mike Johnson", "Speaker Johnson"]
-                if any(ln.lower() in politician_name.lower() for ln in leadership_names):
-                    if committees_str == 'None':
-                        committees_str = "Leadership"
-                    else:
-                        committees_str = f"Leadership; {committees_str}"
-                    
-                context['committees'] = committees_str
-                
-                # Cache for future use
-                if use_cache:
-                    _politician_cache[politician_name] = {
-                        'id': politician_id,
-                        'committees_str': committees_str
-                    }
-                else:
-                    context['committees'] = 'None (no committee assignments found)'
-            else:
-                context['committees'] = f'Unknown (politician "{politician_name}" not found in database)'
-                
+            entry = _fetch_politician_committees(
+                client, politician_name, politician_id=politician_id
+            )
+            context["committees"] = entry["committees_str"]
+            if use_cache:
+                _politician_cache[cache_key] = entry
+
     except Exception as e:
         logger.warning(f"Failed to fetch committee data for {politician_name}: {e}")
-        context['committees'] = 'Error fetching committee data'
+        context["committees"] = "Error fetching committee data"
         
     return context
 
@@ -1007,7 +991,9 @@ def analyze_session(
         executive_session = is_executive_chamber(session_chamber)
         # Executive officers have no committees — skip the degenerate prefetch.
         if not executive_session:
-            prefetch_politician_committees(supabase, politician_name)
+            prefetch_politician_committees(
+                supabase, politician_name, politician_id=trades[0].get("politician_id")
+            )
         
         # Enrich each trade with context (now uses cache, no Supabase calls)
         enriched_trades = []

@@ -102,3 +102,24 @@ class TestKeanAlias:
 
     def test_normalize_ticker(self) -> None:
         assert normalize_ticker(" eqt ") == "EQT"
+        assert normalize_ticker("BRK.B") == "BRK.B"
+        assert normalize_ticker("BRK-B") == "BRK.B"
+        assert normalize_ticker("BRK/B") == "BRK.B"
+        assert normalize_ticker("brk/b") == "BRK.B"
+        assert normalize_ticker("BF-A") == "BF.A"
+        # Exchange suffixes and multi-letter/non-letter forms stay untouched.
+        assert normalize_ticker("SHOP.TO") == "SHOP.TO"
+        assert normalize_ticker("WEB.V") == "WEB.V"
+        assert normalize_ticker("ABC.CN") == "ABC.CN"
+        assert normalize_ticker("TECK.B.TO") == "TECK.B.TO"
+        assert normalize_ticker("8376923Z") == "8376923Z"
+        assert normalize_ticker("$BTCUSD") == "$BTCUSD"
+        assert normalize_ticker("BRK--B") == "BRK--B"
+        assert normalize_ticker("BRK-WS") == "BRK-WS"
+        assert normalize_ticker("A1-B") == "A1-B"
+
+    def test_class_share_variants_collide_in_dedupe_key(self) -> None:
+        dot = congress_trade_dedupe_key(99, "BRK.B", "2026-01-27", "$1,001 - $15,000", "Sale", "Self")
+        slash = congress_trade_dedupe_key(99, "BRK/B", "2026-01-27", "$1,001 - $15,000", "Sale", "Self")
+        dash = congress_trade_dedupe_key(99, "BRK-B", "2026-01-27", "$1,001 - $15,000", "Sale", "Self")
+        assert dot == slash == dash
