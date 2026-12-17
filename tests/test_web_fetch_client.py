@@ -39,6 +39,29 @@ class TestFlareSolverrFetch:
         body = client.fetch_via_flaresolverr_text("https://example.com/article")
         assert body == "<html><body>Hello</body></html>"
 
+    def test_wait_seconds_is_sent_and_extends_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = WebFetchClient(flaresolverr_url="http://flaresolverr.test:8191")
+        seen: list[tuple[dict[str, Any], float]] = []
+
+        def fake_post(url: str, *, json: dict[str, Any], headers: dict[str, str], timeout: float):
+            seen.append((json, timeout))
+            response = MagicMock()
+            response.raise_for_status = MagicMock()
+            response.json.return_value = {
+                "status": "ok",
+                "solution": {"status": 200, "response": "<html>x</html>", "headers": {}},
+            }
+            return response
+
+        monkeypatch.setattr("web_dashboard.web_fetch_client.requests.post", fake_post)
+
+        client.fetch_via_flaresolverr_text("https://example.com/a", max_timeout_ms=60000)
+        client.fetch_via_flaresolverr_text("https://example.com/a", max_timeout_ms=60000, wait_seconds=5)
+        (plain, plain_timeout), (waited, waited_timeout) = seen
+        assert "waitInSeconds" not in plain
+        assert waited["waitInSeconds"] == 5
+        assert waited_timeout == plain_timeout + 5
+
     def test_fetch_via_flaresolverr_returns_none_on_connection_error(
         self,
         monkeypatch: pytest.MonkeyPatch,

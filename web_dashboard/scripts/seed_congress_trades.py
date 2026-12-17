@@ -1400,6 +1400,10 @@ CUTOFF_STOP_CONSECUTIVE_PAGES = 3
 NO_IN_WINDOW_STOP_CONSECUTIVE_PAGES = 25
 # Sub-page size used to recover a top-level page that capitoltrades served without its table.
 SUBPAGE_RECOVERY_SIZE = 25
+# capitoltrades renders the trade table client-side ("Loading trades..."). Without a
+# wait, FlareSolverr returned the page before the table about half the time
+# (0/6 pages vs 6/6 with a 5 s wait, probed 2026-12-17).
+FLARESOLVERR_WAIT_SECONDS = float(os.getenv("CONGRESS_FLARESOLVERR_WAIT_SECONDS", "5"))
 # Stop loudly if N consecutive top-level pages arrive without a trade table.
 TABLELESS_STOP_CONSECUTIVE_PAGES = 3
 
@@ -1567,7 +1571,10 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     total_errors = 0
 
     def _fetch_html(target_url: str) -> Optional[str]:
-        fetched = fetch_page_via_flaresolverr(target_url) if flaresolverr_available else None
+        fetched = (
+            fetch_page_via_flaresolverr(target_url, wait_seconds=FLARESOLVERR_WAIT_SECONDS)
+            if flaresolverr_available else None
+        )
         if not fetched:
             fetched = fetch_page_direct(target_url)
         return fetched
@@ -1949,7 +1956,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
         unmatched_suffix = f", unmatched({len(unmatched_politicians)})=[{sample}]"
     summary_line = (
         f"SUMMARY: pages={pages_processed}, pages_skipped={pages_skipped}, "
-        f"extracted={total_extracted}, mapped={total_mapped}, inserted={total_added}, "
+        f"extracted={total_extracted}, mapped={total_mapped}, upserted={total_added}, "
         f"skipped_non_equity={total_skipped_non_equity}, "
         f"skipped_unmapped={total_skipped_unmapped}, "
         f"skipped_no_politician={total_skipped_no_politician}"
@@ -1960,7 +1967,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     print("=" * 70)
     print("✅ SEEDING COMPLETE")
     print("=" * 70)
-    print(f"Total trades imported: {total_added:,}")
+    print(f"Total trades upserted (new or updated): {total_added:,}")
     print(f"Total skipped: {total_skipped:,}")
     print(f"Total errors: {total_errors:,}")
     print(summary_line)

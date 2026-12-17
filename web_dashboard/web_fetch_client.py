@@ -169,12 +169,16 @@ class WebFetchClient:
         extra_headers: Optional[Mapping[str, str]] = None,
         cookies: Optional[Mapping[str, str]] = None,
         require_http_200: bool = False,
+        wait_seconds: Optional[float] = None,
     ) -> Optional[FlareSolverrSolution]:
         """Fetch ``url`` through FlareSolverr. Returns ``None`` on any failure.
 
         ``cookies`` is a name->value mapping sent to the target site (e.g. an
         authenticated session), letting FlareSolverr solve a Cloudflare
         challenge while carrying our own login.
+
+        ``wait_seconds`` asks FlareSolverr to wait after the page loads before
+        returning it, for sites that render their content client-side.
         """
         if not self.flaresolverr_url:
             return None
@@ -186,6 +190,8 @@ class WebFetchClient:
         }
         if extra_headers:
             payload["headers"] = dict(extra_headers)
+        if wait_seconds:
+            payload["waitInSeconds"] = int(round(wait_seconds))
         if cookies:
             payload["cookies"] = [
                 {"name": name, "value": value}
@@ -195,7 +201,7 @@ class WebFetchClient:
 
         post_timeout = request_timeout_seconds
         if post_timeout is None:
-            post_timeout = (max_timeout_ms / 1000.0) + 10.0
+            post_timeout = (max_timeout_ms / 1000.0) + 10.0 + (wait_seconds or 0)
 
         try:
             logger.debug("Requesting via FlareSolverr: %s", url)
@@ -255,6 +261,7 @@ class WebFetchClient:
         request_timeout_seconds: Optional[float] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         require_http_200: bool = False,
+        wait_seconds: Optional[float] = None,
     ) -> Optional[str]:
         solution = self.fetch_via_flaresolverr(
             url,
@@ -262,6 +269,7 @@ class WebFetchClient:
             request_timeout_seconds=request_timeout_seconds,
             extra_headers=extra_headers,
             require_http_200=require_http_200,
+            wait_seconds=wait_seconds,
         )
         return solution.response_body if solution else None
 
@@ -386,12 +394,14 @@ def fetch_page_via_flaresolverr(
     *,
     max_timeout_ms: int = DEFAULT_FLARESOLVERR_MAX_TIMEOUT_MS,
     request_timeout_seconds: Optional[float] = None,
+    wait_seconds: Optional[float] = None,
 ) -> Optional[str]:
     """Module-level helper for scripts that only need FlareSolverr text fetch."""
     return get_web_fetch_client().fetch_via_flaresolverr_text(
         url,
         max_timeout_ms=max_timeout_ms,
         request_timeout_seconds=request_timeout_seconds,
+        wait_seconds=wait_seconds,
     )
 
 
