@@ -371,7 +371,10 @@ exits. ARK funds are pooled; index and thematic funds are controls.
   retried, then re-fetched in 25-row pieces. "Sept" dates parse. The run fails loudly instead of looping.
   It now runs daily at 04:30 PT with months_back=1.
 - **Backfill so far:** disclosures for November went from 79 to 214 and for December from 32 to 450.
-  Pages 15 and up (September trades disclosed in October and November) are not collected yet. After four
-  runs in 75 minutes the site served pages without tables (probably throttling). To finish, run once by
-  hand after a cool-down with `start_page=15, months_back=3`.
+  Pages 15 and up (September trades disclosed in October and November) are not collected yet. Runs kept
+  stopping on pages served without a table. I first blamed throttling, but that was wrong: the same pages
+  failed again after a day's rest. The page fills its table client-side ("Loading trades..."), and
+  FlareSolverr returned it before the table about half the time. A probe got 0 of 6 tables without a
+  wait and 6 of 6 with `waitInSeconds=5`, which the scraper now sends (2026-12-17). To finish, run once
+  with `start_page=15, months_back=3`.
 - **The event studies above used data through October 2026**, which the outage does not affect.
