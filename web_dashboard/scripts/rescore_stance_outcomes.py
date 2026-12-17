@@ -46,9 +46,9 @@ def _hit(stance: str, excess: Any) -> bool | None:
         return None
     s = (stance or "").upper()
     ex = float(excess)
-    if s in {"BUY", "BULLISH", "VERY_BULLISH"}:
+    if s in {"BUY", "BULLISH", "VERY_BULLISH", "STRONG_BULLISH"}:
         return ex > 0
-    if s in {"SELL", "BEARISH", "VERY_BEARISH", "AVOID"}:
+    if s in {"SELL", "BEARISH", "VERY_BEARISH", "STRONG_BEARISH", "AVOID"}:
         return ex < 0
     return None
 

@@ -16,6 +16,15 @@ def test_is_directional_stance_buy_sell() -> None:
     assert is_directional_stance("BULLISH") is True
 
 
+def test_is_directional_stance_strong_stances_are_scored() -> None:
+    from web_dashboard.stance_history import BEARISH_STANCES, BULLISH_STANCES
+
+    assert is_directional_stance("STRONG_BULLISH") is True
+    assert is_directional_stance("strong_bearish") is True
+    assert "STRONG_BULLISH" in BULLISH_STANCES
+    assert "STRONG_BEARISH" in BEARISH_STANCES
+
+
 def test_is_directional_stance_excludes_risk_watch() -> None:
     assert is_directional_stance("RISK") is False
     assert is_directional_stance("WATCH") is False

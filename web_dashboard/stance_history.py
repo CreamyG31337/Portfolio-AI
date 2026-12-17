@@ -23,17 +23,17 @@ logger = logging.getLogger(__name__)
 # accident; a stance added to one and not the others silently changes a hit rate
 # without changing any test.
 #
-# KNOWN GAP: ai_prompts emits STRONG_BULLISH / STRONG_BEARISH (see the response
-# schemas around ai_prompts.py:356), but they are deliberately NOT listed here.
-# is_directional_stance gates jobs_stance_outcomes' scoreable filter, so the
-# model's highest-conviction calls are currently never scored at all. Adding them
-# is a real change to what enters the ledger -- a product decision, not a cleanup
-# -- so it is left alone here rather than smuggled in with a refactor.
+# ai_prompts emits STRONG_BULLISH / STRONG_BEARISH (see the response schemas around
+# ai_prompts.py:371). They were left out of these sets until 2026-12-17, so the
+# model's highest-conviction calls were never scored. The owner decided they
+# should be scored, so they are listed now and score in the same direction as
+# BULLISH / BEARISH.
 BULLISH_STANCES = frozenset(
     {
         "BUY",
         "BULLISH",
         "VERY_BULLISH",
+        "STRONG_BULLISH",
     }
 )
 
@@ -42,6 +42,7 @@ BEARISH_STANCES = frozenset(
         "SELL",
         "BEARISH",
         "VERY_BEARISH",
+        "STRONG_BEARISH",
         "AVOID",
     }
 )
