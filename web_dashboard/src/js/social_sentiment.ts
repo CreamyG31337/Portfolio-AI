@@ -3,6 +3,37 @@
  * Handles AgGrid initialization, data fetching, and interactions
  */
 
+function escapeHtml(text: unknown): string {
+    if (text === null || text === undefined) return '';
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeHttpUrl(rawUrl: unknown): string {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+    try {
+        const parsed = new URL(rawUrl.trim(), window.location.origin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return '';
+        }
+        return parsed.toString();
+    } catch {
+        return '';
+    }
+}
+
+function truncateWords(text: string, maxLen: number): string {
+    if (text.length <= maxLen) return text;
+    const sliced = text.slice(0, maxLen);
+    const lastSpace = sliced.lastIndexOf(' ');
+    const boundary = lastSpace > 0 ? sliced.slice(0, lastSpace).trimEnd() : '';
+    return `${boundary || sliced.trimEnd()}…`;
+}
+
 // AgGrid types
 interface AgGridParams {
     value: string | null;
@@ -762,24 +793,24 @@ async function loadAIDetails(analysisId: number, sessionId: number): Promise<voi
             detailsDiv.innerHTML = `
                 <div class="bg-dashboard-surface p-4 rounded border border-border">
                     <h4 class="font-semibold mb-2 text-text-primary">Analysis Summary</h4>
-                    <p class="text-sm mb-4 text-text-secondary">${analysis.summary || 'No summary available'}</p>
+                    <p class="text-sm mb-4 text-text-secondary">${escapeHtml(analysis.summary || 'No summary available')}</p>
                     
                     <h4 class="font-semibold mb-2 text-text-primary">Key Themes</h4>
                     <ul class="list-disc list-inside text-sm mb-4 text-text-secondary">
                         ${analysis.key_themes && analysis.key_themes.length > 0
-                    ? analysis.key_themes.map((theme: string) => `<li>${theme}</li>`).join('')
+                    ? analysis.key_themes.map((theme: string) => `<li>${escapeHtml(theme)}</li>`).join('')
                     : '<li>No themes identified</li>'}
                     </ul>
                     
                     <h4 class="font-semibold mb-2 text-text-primary">Detailed Reasoning</h4>
-                    <p class="text-sm mb-4 text-text-secondary">${analysis.reasoning || 'No reasoning provided'}</p>
+                    <p class="text-sm mb-4 text-text-secondary">${escapeHtml(analysis.reasoning || 'No reasoning provided')}</p>
                     
                     ${extractedTickers.length > 0 ? `
                         <h4 class="font-semibold mb-2 text-text-primary">Extracted Tickers</h4>
                         <div class="text-sm mb-4 text-text-secondary">
                             ${extractedTickers.map((t: any) => `
                                 <div class="mb-1">
-                                    <strong>${t.ticker}</strong> (${(t.confidence * 100).toFixed(1)}%) - ${t.company_name || 'Unknown'}
+                                    <strong>${escapeHtml(t.ticker)}</strong> (${((Number(t.confidence) || 0) * 100).toFixed(1)}%) - ${escapeHtml(t.company_name || 'Unknown')}
                                     ${t.is_primary ? ' <span class="text-theme-success-text">Primary</span>' : ''}
                                 </div>
                             `).join('')}
@@ -788,19 +819,23 @@ async function loadAIDetails(analysisId: number, sessionId: number): Promise<voi
                     
                     ${posts.length > 0 ? `
                         <h4 class="font-semibold mb-2 text-text-primary">Sample Posts</h4>
-                        ${posts.map((post: any) => `
+                        ${posts.map((post: any) => {
+                            const postContent = String(post.content || '');
+                            const safePostUrl = sanitizeHttpUrl(post.url);
+                            return `
                             <div class="mb-3 p-2 bg-dashboard-surface-alt rounded border border-border">
                                 <div class="flex justify-between mb-1">
-                                    <span class="font-semibold text-sm text-text-primary">${post.author || 'Unknown'}</span>
-                                    <span class="text-xs text-text-secondary">${post.posted_at}</span>
+                                    <span class="font-semibold text-sm text-text-primary">${escapeHtml(post.author || 'Unknown')}</span>
+                                    <span class="text-xs text-text-secondary">${escapeHtml(post.posted_at)}</span>
                                 </div>
-                                <p class="text-sm text-text-primary">${post.content ? (post.content.length > 300 ? post.content.substring(0, 300) + '...' : post.content) : ''}</p>
+                                <p class="text-sm text-text-primary"${postContent ? ` title="${escapeHtml(postContent)}"` : ''}>${postContent ? escapeHtml(truncateWords(postContent, 300)) : ''}</p>
                                 <div class="flex justify-between text-xs text-text-secondary mt-1">
-                                    <span>👍 ${post.engagement_score || 0} engagement</span>
-                                    ${post.url ? `<a href="${post.url}" target="_blank" class="text-accent hover:underline">View Original</a>` : ''}
+                                    <span>👍 ${escapeHtml(post.engagement_score ?? 0)} engagement</span>
+                                    ${safePostUrl ? `<a href="${escapeHtml(safePostUrl)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">View Original</a>` : ''}
                                 </div>
                             </div>
-                        `).join('')}
+                        `;
+                        }).join('')}
                     ` : ''}
                 </div>
             `;

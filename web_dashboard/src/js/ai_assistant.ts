@@ -7,6 +7,37 @@ import { csrfFetch } from './csrf.js';
 import { initCollapsesIn } from './collapse.js';
 import { usablePromptTokenBudget } from './ollama_ctx_budget.js';
 
+function escapeHtml(text: unknown): string {
+    if (text === null || text === undefined) return '';
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeHttpUrl(rawUrl: unknown): string {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+    try {
+        const parsed = new URL(rawUrl.trim(), window.location.origin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return '';
+        }
+        return parsed.toString();
+    } catch {
+        return '';
+    }
+}
+
+function truncateWords(text: string, maxLen: number): string {
+    if (text.length <= maxLen) return text;
+    const sliced = text.slice(0, maxLen);
+    const lastSpace = sliced.lastIndexOf(' ');
+    const boundary = lastSpace > 0 ? sliced.slice(0, lastSpace).trimEnd() : '';
+    return `${boundary || sliced.trimEnd()}…`;
+}
+
 // Configuration interfaces
 interface AIAssistantConfig {
     userEmail: string;
@@ -2523,10 +2554,13 @@ class AIAssistant {
         searchData.results.slice(0, maxResults).forEach((result: any, idx: number) => {
             const resultItem = document.createElement('div');
             resultItem.className = 'p-2 rounded border bg-dashboard-surface border-border';
-            const title = result.title || 'Untitled';
-            const url = result.url || '#';
-            const snippet = result.content || result.snippet || '';
-            resultItem.innerHTML = `<div class="font-semibold text-sm mb-1"><a href="${url}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${idx + 1}. ${title}</a></div>${snippet ? `<div class="text-xs text-text-secondary">${snippet.substring(0, 200)}...</div>` : ''}`;
+            const title = escapeHtml(result.title || 'Untitled');
+            const safeUrl = sanitizeHttpUrl(result.url);
+            const snippet = String(result.content || result.snippet || '');
+            const titleHtml = safeUrl
+                ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${idx + 1}. ${title}</a>`
+                : `${idx + 1}. ${title}`;
+            resultItem.innerHTML = `<div class="font-semibold text-sm mb-1">${titleHtml}</div>${snippet ? `<div class="text-xs text-text-secondary" title="${escapeHtml(snippet)}">${escapeHtml(truncateWords(snippet, 200))}</div>` : ''}`;
             content.appendChild(resultItem);
         });
 
@@ -2563,21 +2597,21 @@ class AIAssistant {
         articles.forEach((article: any, idx: number) => {
             const articleItem = document.createElement('div');
             articleItem.className = 'p-2 rounded border bg-dashboard-surface border-border';
-            const title = article.title || 'Untitled';
-            const summary = article.summary || '';
-            const similarity = article.similarity || 0;
+            const escapedTitle = escapeHtml(article.title || 'Untitled');
+            const summary = String(article.summary || '');
+            const similarity = Number(article.similarity) || 0;
             const articleId = article.id || article.article_id;
-            const sourceUrl = article.url || article.source_url;
+            const safeSourceUrl = sanitizeHttpUrl(article.url || article.source_url);
 
             // Create clickable link - prefer local research page, fallback to source URL
-            let titleHtml = title;
+            let titleHtml = escapedTitle;
             if (articleId) {
-                titleHtml = `<a href="/research?highlight=${articleId}" class="text-accent hover:underline">${title}</a>`;
-            } else if (sourceUrl) {
-                titleHtml = `<a href="${sourceUrl}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${title}</a>`;
+                titleHtml = `<a href="/research?highlight=${escapeHtml(encodeURIComponent(String(articleId)))}" class="text-accent hover:underline">${escapedTitle}</a>`;
+            } else if (safeSourceUrl) {
+                titleHtml = `<a href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">${escapedTitle}</a>`;
             }
 
-            articleItem.innerHTML = `<div class="font-semibold text-sm mb-1">${idx + 1}. ${titleHtml} <span class="text-xs text-text-tertiary">(${(similarity * 100).toFixed(0)}% match)</span></div>${summary ? `<div class="text-xs text-text-secondary">${summary.substring(0, 200)}...</div>` : ''}`;
+            articleItem.innerHTML = `<div class="font-semibold text-sm mb-1">${idx + 1}. ${titleHtml} <span class="text-xs text-text-tertiary">(${(similarity * 100).toFixed(0)}% match)</span></div>${summary ? `<div class="text-xs text-text-secondary" title="${escapeHtml(summary)}">${escapeHtml(truncateWords(summary, 200))}</div>` : ''}`;
             content.appendChild(articleItem);
         });
 

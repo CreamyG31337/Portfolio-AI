@@ -1308,27 +1308,70 @@
     }
 
     function createResultCard(result, index) {
+        const escapeHtml = (text) => {
+            if (text === null || text === undefined) return '';
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        };
+        const sanitizeHttpUrl = (rawUrl) => {
+            if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+            try {
+                const parsed = new URL(rawUrl.trim(), window.location.origin);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                    return '';
+                }
+                return parsed.toString();
+            } catch {
+                return '';
+            }
+        };
+        const truncateWords = (text, maxLen) => {
+            if (text.length <= maxLen) return text;
+            const sliced = text.slice(0, maxLen);
+            const lastSpace = sliced.lastIndexOf(' ');
+            const boundary = lastSpace > 0 ? sliced.slice(0, lastSpace).trimEnd() : '';
+            return `${boundary || sliced.trimEnd()}…`;
+        };
+
+        const rawId = String(result.id ?? '');
+        const safeIdAttr = escapeHtml(rawId);
+        const safeJsId = escapeHtml(JSON.stringify(rawId));
+        const safeUrl = sanitizeHttpUrl(result.url);
+        const escapedTitle = escapeHtml(result.title || 'No title');
+        const escapedUrlText = escapeHtml(result.url || '');
+        const rawContent = String(result.content || '');
+        const titleHtml = safeUrl
+            ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="hover:text-accent hover:underline">
+                            ${escapedTitle}
+                            <i class="fas fa-external-link-alt text-xs ml-1 text-text-tertiary"></i>
+                        </a>`
+            : escapedTitle;
+        const urlHtml = safeUrl
+            ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="hover:text-accent break-all">${escapedUrlText}</a>`
+            : `<span class="break-all">${escapedUrlText}</span>`;
+
         const card = document.createElement('div');
         card.className = 'bg-dashboard-background rounded-lg border border-border p-4';
-        card.id = `result-card-${result.id}`;
+        card.id = `result-card-${rawId}`;
 
         card.innerHTML = `
             <div class="flex items-start justify-between mb-3">
                 <div class="flex-1">
                     <h4 class="text-lg font-bold text-text-primary mb-1">
-                        <a href="${result.url || '#'}" target="_blank" class="hover:text-accent hover:underline">
-                            ${result.title || 'No title'}
-                            <i class="fas fa-external-link-alt text-xs ml-1 text-text-tertiary"></i>
-                        </a>
+                        ${titleHtml}
                     </h4>
                     <p class="text-sm text-text-secondary mb-2">
-                        <a href="${result.url || '#'}" target="_blank" class="hover:text-accent break-all">${result.url || ''}</a>
+                        ${urlHtml}
                     </p>
-                    ${result.content ? `<p class="text-sm text-text-secondary mb-2">${result.content.substring(0, 200)}...</p>` : ''}
-                    ${result.publishedDate ? `<p class="text-xs text-text-tertiary"><i class="far fa-calendar-alt mr-1"></i>${result.publishedDate}</p>` : ''}
+                    ${rawContent ? `<p class="text-sm text-text-secondary mb-2" title="${escapeHtml(rawContent)}">${escapeHtml(truncateWords(rawContent, 200))}</p>` : ''}
+                    ${result.publishedDate ? `<p class="text-xs text-text-tertiary"><i class="far fa-calendar-alt mr-1"></i>${escapeHtml(result.publishedDate)}</p>` : ''}
                 </div>
                 <div class="ml-4">
-                    <span id="state-badge-${result.id}" class="inline-block px-2 py-1 text-xs font-medium rounded border border-border bg-dashboard-surface-alt text-text-secondary">
+                    <span id="state-badge-${safeIdAttr}" class="inline-block px-2 py-1 text-xs font-medium rounded border border-border bg-dashboard-surface-alt text-text-secondary">
                         Not Scraped
                     </span>
                 </div>
@@ -1336,26 +1379,26 @@
 
             <!-- Action Buttons -->
             <div class="flex flex-wrap gap-2 mb-3">
-                <button onclick="scrapeResult('${result.id}')" id="btn-scrape-${result.id}"
+                <button onclick="scrapeResult(${safeJsId})" id="btn-scrape-${safeIdAttr}"
                     class="px-3 py-1.5 text-xs font-medium rounded border border-accent text-accent hover:bg-accent/10 focus:outline-hidden transition-colors">
                     <i class="fas fa-download mr-1"></i>Scrape
                 </button>
-                <button onclick="summarizeResult('${result.id}')" id="btn-summarize-${result.id}"
+                <button onclick="summarizeResult(${safeJsId})" id="btn-summarize-${safeIdAttr}"
                     class="px-3 py-1.5 text-xs font-medium rounded border border-border text-text-secondary hover:bg-dashboard-surface-alt focus:outline-hidden transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     disabled>
                     <i class="fas fa-file-alt mr-1"></i>Summarize
                 </button>
-                <button onclick="analyzeResult('${result.id}')" id="btn-analyze-${result.id}"
+                <button onclick="analyzeResult(${safeJsId})" id="btn-analyze-${safeIdAttr}"
                     class="px-3 py-1.5 text-xs font-medium rounded border border-border text-text-secondary hover:bg-dashboard-surface-alt focus:outline-hidden transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     disabled>
                     <i class="fas fa-brain mr-1"></i>Analyze
                 </button>
-                <button onclick="reanalyzeResult('${result.id}')" id="btn-reanalyze-${result.id}"
+                <button onclick="reanalyzeResult(${safeJsId})" id="btn-reanalyze-${safeIdAttr}"
                     class="px-3 py-1.5 text-xs font-medium rounded border border-border text-text-secondary hover:bg-dashboard-surface-alt focus:outline-hidden transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     disabled>
                     <i class="fas fa-sync-alt mr-1"></i>Reprocess
                 </button>
-                <button onclick="saveResult('${result.id}')" id="btn-save-${result.id}"
+                <button onclick="saveResult(${safeJsId})" id="btn-save-${safeIdAttr}"
                     class="px-3 py-1.5 text-xs font-medium rounded border border-accent text-accent hover:bg-accent/10 focus:outline-hidden transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     disabled>
                     <i class="fas fa-save mr-1"></i>Save
@@ -1363,28 +1406,28 @@
             </div>
 
             <!-- Expandable Sections -->
-            <div id="content-section-${result.id}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
+            <div id="content-section-${safeIdAttr}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
                 <h5 class="text-sm font-semibold text-text-primary mb-2">Scraped Content</h5>
-                <div id="content-text-${result.id}" class="text-sm text-text-secondary whitespace-pre-wrap max-h-60 overflow-y-auto"></div>
+                <div id="content-text-${safeIdAttr}" class="text-sm text-text-secondary whitespace-pre-wrap max-h-60 overflow-y-auto"></div>
             </div>
 
-            <div id="summary-section-${result.id}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
+            <div id="summary-section-${safeIdAttr}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
                 <h5 class="text-sm font-semibold text-text-primary mb-2">Summary</h5>
-                <div id="summary-text-${result.id}" class="text-sm text-text-secondary whitespace-pre-wrap"></div>
+                <div id="summary-text-${safeIdAttr}" class="text-sm text-text-secondary whitespace-pre-wrap"></div>
             </div>
 
-            <div id="analysis-section-${result.id}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
+            <div id="analysis-section-${safeIdAttr}" class="hidden mt-3 p-3 bg-dashboard-surface rounded border border-border">
                 <h5 class="text-sm font-semibold text-text-primary mb-2">Analysis</h5>
-                <div id="analysis-text-${result.id}" class="text-sm text-text-secondary"></div>
+                <div id="analysis-text-${safeIdAttr}" class="text-sm text-text-secondary"></div>
             </div>
 
             <!-- Loading Indicator -->
-            <div id="loading-${result.id}" class="hidden mt-2 text-xs text-text-tertiary">
-                <i class="fas fa-spinner fa-spin mr-1"></i><span id="loading-text-${result.id}">Processing...</span>
+            <div id="loading-${safeIdAttr}" class="hidden mt-2 text-xs text-text-tertiary">
+                <i class="fas fa-spinner fa-spin mr-1"></i><span id="loading-text-${safeIdAttr}">Processing...</span>
             </div>
 
             <!-- Error Message -->
-            <div id="error-${result.id}" class="hidden mt-2 p-2 bg-theme-error-bg border border-theme-error-text text-theme-error-text rounded text-xs"></div>
+            <div id="error-${safeIdAttr}" class="hidden mt-2 p-2 bg-theme-error-bg border border-theme-error-text text-theme-error-text rounded text-xs"></div>
         `;
 
         return card;
