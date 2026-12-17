@@ -1119,13 +1119,16 @@ function renderTickerPortfolioData(portfolioData: TickerPortfolioData): void {
             const sortedTrades = sortRecordsByDateDesc(portfolioData.trades, ["date"]);
             sortedTrades.slice(0, 20).forEach(trade => {
                 const row = document.createElement('tr');
+                const escapedReason = escapeHtml(trade.reason || 'N/A');
                 row.innerHTML = `
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-text-primary">${formatDate(trade.date)}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-text-primary">${inferTickerTradeAction(trade)}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-text-primary">${formatNumber(trade.shares || 0, 2)}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-text-primary">${formatCurrency(trade.price || 0)}</td>
                     <td class="px-6 py-4 whitespace-nowrap text-sm text-text-primary">${trade.fund || 'N/A'}</td>
-                    <td class="px-6 py-4 text-sm text-text-secondary">${(trade.reason || 'N/A').substring(0, 50)}</td>
+                    <td class="px-6 py-4 text-sm text-text-secondary max-w-md">
+                        <div class="line-clamp-3 break-words" title="${escapedReason}">${escapedReason}</div>
+                    </td>
                 `;
                 tbody.appendChild(row);
             });
@@ -1801,8 +1804,8 @@ function renderCongressTradesPage(): void {
         }
 
         const scoreDisplay = trade.score_display || '⚪ N/A';
-        const reasoningText = trade.analysis_reasoning_short || trade.analysis_reasoning || 'N/A';
-        const reasoningFull = trade.analysis_reasoning || reasoningText;
+        const reasoningFull = trade.analysis_reasoning || trade.analysis_reasoning_short || 'N/A';
+        const escapedReasoning = escapeHtml(reasoningFull);
 
         row.innerHTML = `
             <td class="px-4 py-4 whitespace-nowrap text-sm text-text-primary">${formatDate(trade.transaction_date)}</td>
@@ -1818,8 +1821,8 @@ function renderCongressTradesPage(): void {
             <td class="px-4 py-4 whitespace-nowrap text-sm text-text-primary">${escapeHtml(trade.state || 'N/A')}</td>
             <td class="px-4 py-4 whitespace-nowrap text-sm text-text-primary">${escapeHtml(trade.owner || 'N/A')}</td>
             <td class="px-4 py-4 whitespace-nowrap text-sm text-text-primary">${escapeHtml(scoreDisplay)}</td>
-            <td class="px-4 py-4 text-sm text-text-secondary max-w-xs truncate">
-                ${escapeHtml(reasoningText)}
+            <td class="px-4 py-4 text-sm text-text-secondary max-w-xs">
+                <div class="line-clamp-3 break-words" title="${escapedReasoning}">${escapedReasoning}</div>
             </td>
         `;
         tbody.appendChild(row);
@@ -3476,7 +3479,7 @@ function escapeHtml(text: string | null | undefined): string {
     if (!text) return '';
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function sanitizeHttpUrl(rawUrl: string | null | undefined): string {
