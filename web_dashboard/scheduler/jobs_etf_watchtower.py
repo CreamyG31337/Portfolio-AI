@@ -12,30 +12,15 @@ Supported ETFs:
 - Global X: BOTZ, LIT
 
 Change Detection:
-- Detects significant changes in holdings (MIN_SHARE_CHANGE or MIN_PERCENT_CHANGE)
+- Estimates daily fund flow ratio as the median of (shares_now / shares_prev) across
+  overlapping holdings with positive shares (defaults to 1.0 when fewer than 5 overlap)
+- Computes each holding's residual share change relative to expected = shares_prev * flow_ratio
+- For actively managed ETFs (ACTIVE_ETFS), flags new positions (prev == 0), removed positions
+  (now == 0), or holdings where both |residual_pct| >= MIN_PERCENT_CHANGE and
+  |residual_shares| >= MIN_RESIDUAL_SHARES
+- For index ETFs (all other ETFs in ETF_CONFIGS), flags only positions added to or removed
+  from the fund (share-level residual drift is index bookkeeping)
 - Filters out non-stock holdings (cash, futures, derivatives)
-- Filters out systematic adjustments (expense ratio deductions, data normalization)
-
-Systematic Adjustment Filtering:
----------------------------------
-The job automatically filters out systematic adjustments that affect all holdings
-proportionally. These are NOT trading activity.
-
-A systematic adjustment is detected when:
-1. 80%+ of changes cluster around the same percentage (within 0.1%)
-2. That percentage is ≤2% (small adjustments, not large trades)
-3. All changes are in the same direction (all buys OR all sells)
-
-Examples of systematic adjustments:
-- Expense ratio deductions (~0.5% annually, applied proportionally)
-- Data normalization/rounding adjustments
-- Systematic rebalancing calculations
-
-Real trading activity shows:
-- Different percentages for different holdings
-- Mixed buys and sells
-- New positions added / old positions removed
-- Varied change patterns
 
 Pagination:
 -----------
@@ -155,30 +140,26 @@ ETF_NAMES = {
     "OIH": "VanEck Oil Services ETF",
 }
 
-# Thresholds for "significant" changes
-MIN_SHARE_CHANGE = 1000  # Minimum absolute share change to log
-MIN_PERCENT_CHANGE = 0.5  # Minimum % change relative to previous holdings
+# Actively managed ETFs. Everything else in ETF_CONFIGS tracks an index,
+# including ARK's IZRL and PRNT, which are index funds.
+ACTIVE_ETFS = {"ARKK", "ARKQ", "ARKW", "ARKG", "ARKF", "ARKX"}
 
-# Systematic Adjustment Detection
-# ===============================
-# The change detection logic filters out systematic adjustments (e.g., expense ratio deductions)
-# that affect all holdings proportionally. These are NOT trading activity.
-#
-# A systematic adjustment is detected when:
-# 1. 80%+ of changes cluster around the same percentage (within 0.1%)
-# 2. That percentage is ≤2% (small adjustments, not large trades)
-# 3. All changes are in the same direction (all buys OR all sells)
-#
-# Examples of systematic adjustments:
-# - Expense ratio deductions (~0.5% annually, applied proportionally)
-# - Data normalization/rounding adjustments
-# - Systematic rebalancing calculations
-#
-# Real trading activity shows:
-# - Different percentages for different holdings
-# - Mixed buys and sells
-# - New positions added / old positions removed
-# - Varied change patterns
+# Thresholds for "significant" changes
+# MIN_SHARE_CHANGE is no longer used by calculate_diff; kept for legacy debug scripts.
+MIN_SHARE_CHANGE = 1000
+MIN_PERCENT_CHANGE = 0.5  # Minimum |residual_pct| relative to flow-adjusted expected shares
+MIN_RESIDUAL_SHARES = 2  # Minimum |residual_shares| to guard against rounding on tiny positions
+MIN_FLOW_OVERLAP = 5  # Minimum overlapping holdings required to estimate median fund flow ratio
+
+# Flow-Adjusted Change Detection
+# ==============================
+# Creation/redemption inflows and outflows scale every holding proportionally.
+# Rather than flagging every holding on flow days, calculate_diff estimates the
+# day's fund flow ratio as median(shares_now / shares_prev) across holdings with
+# positive shares on both days (falling back to 1.0 when fewer than MIN_FLOW_OVERLAP
+# holdings overlap) and flags only new/removed positions or holdings whose residual
+# deviation from shares_prev * flow_ratio exceeds both MIN_PERCENT_CHANGE and
+# MIN_RESIDUAL_SHARES.
 
 # Tickers to exclude from change detection (cash, futures, derivatives, etc.)
 # These are valid holdings but not actionable stock signals
@@ -940,7 +921,7 @@ def get_previous_holdings(pc: PostgresClient, etf_ticker: str, date: datetime) -
 
 
 def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str) -> List[Dict]:
-    """Calculate significant holding changes.
+    """Calculate significant flow-adjusted holding changes.
     
     Args:
         today: Today's holdings DataFrame
@@ -948,7 +929,7 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
         etf_ticker: ETF ticker for logging
         
     Returns:
-        List of dicts with significant changes (filtered to stocks only, excluding systematic adjustments)
+        List of dicts with significant stock changes (new, removed, or residual beyond thresholds)
     """
     # Convert shares to float to avoid Decimal/float type mismatch
     # PostgreSQL returns NUMERIC as Decimal, but pandas operations need float
@@ -972,15 +953,51 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
     merged['shares_now'] = pd.to_numeric(merged['shares_now'], errors='coerce').astype(float).fillna(0)
     merged['shares_prev'] = pd.to_numeric(merged['shares_prev'], errors='coerce').astype(float).fillna(0)
     
-    # Calculate absolute and percentage change
+    # Calculate raw absolute and percentage change
     merged['share_diff'] = merged['shares_now'] - merged['shares_prev']
-    merged['percent_change'] = ((merged['share_diff'] / merged['shares_prev']) * 100).replace([float('inf'), -float('inf')], 100)
-    
-    # Filter for significant changes
-    significant = merged[
-        (merged['share_diff'].abs() >= MIN_SHARE_CHANGE) |
-        (merged['percent_change'].abs() >= MIN_PERCENT_CHANGE)
-    ].copy()
+    merged['percent_change'] = (
+        ((merged['share_diff'] / merged['shares_prev']) * 100)
+        .replace([float('inf'), -float('inf')], 100.0)
+        .fillna(0.0)
+    )
+
+    # Estimate daily fund flow ratio across holdings present with positive shares on both days
+    both_positive = (merged['shares_now'] > 0) & (merged['shares_prev'] > 0)
+    if int(both_positive.sum()) >= MIN_FLOW_OVERLAP:
+        flow_ratio = float(
+            (merged.loc[both_positive, 'shares_now'] / merged.loc[both_positive, 'shares_prev']).median()
+        )
+        if not np.isfinite(flow_ratio) or flow_ratio <= 0:
+            flow_ratio = 1.0
+    else:
+        flow_ratio = 1.0
+
+    expected = merged['shares_prev'] * flow_ratio
+    merged['flow_pct'] = (flow_ratio - 1.0) * 100.0
+    merged['residual_shares'] = merged['shares_now'] - expected
+    merged['residual_pct'] = (
+        ((merged['residual_shares'] / expected) * 100)
+        .replace([float('inf'), -float('inf')], 100.0)
+        .fillna(0.0)
+    )
+
+    # Significant if new, removed, or (for active ETFs) residual exceeds both thresholds
+    is_new = (merged['shares_prev'] == 0) & (merged['shares_now'] > 0)
+    is_removed = (merged['shares_prev'] > 0) & (merged['shares_now'] == 0)
+    is_residual_sig = (
+        (~is_new)
+        & (~is_removed)
+        & (merged['residual_pct'].abs() >= MIN_PERCENT_CHANGE)
+        & (merged['residual_shares'].abs() >= MIN_RESIDUAL_SHARES)
+    )
+
+    is_active = etf_ticker in ACTIVE_ETFS
+    if is_active:
+        significant = merged[is_new | is_removed | is_residual_sig].copy()
+        ignored_residual = 0
+    else:
+        significant = merged[is_new | is_removed].copy()
+        ignored_residual = int(is_residual_sig.sum())
     
     # Filter out non-stock tickers (cash, futures, derivatives)
     before_filter = len(significant)
@@ -991,41 +1008,27 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
     if filtered_out > 0:
         logger.info(f"🔍 {etf_ticker}: Filtered out {filtered_out} non-stock changes (cash/futures/derivatives)")
 
+    if not is_active:
+        logger.info(
+            f"📊 {etf_ticker}: index fund, reporting {len(significant)} adds/removes, "
+            f"ignored {ignored_residual} residual changes"
+        )
+
     # Early return if all changes were filtered out
     if len(significant) == 0:
-        logger.info(f"📊 {etf_ticker}: No significant stock changes after filtering")
+        if is_active:
+            logger.info(f"📊 {etf_ticker}: No significant stock changes after filtering (flow {((flow_ratio - 1.0) * 100.0):+.2f}%)")
         return []
-
-    # Detect and filter systematic adjustments (e.g., expense ratio deductions)
-    # Systematic adjustments affect all holdings by approximately the same percentage
-    # This is NOT trading activity - it's administrative adjustments like fee deductions
-    # See documentation at top of file for detection criteria
-    if len(significant) > 5:  # Need enough data points to detect pattern
-        from collections import Counter
-        # Round percentages to 0.1% to detect clustering
-        # OPTIMIZATION: Replaced slow .iterrows() with vectorized .abs().round().tolist()
-        rounded_pcts = significant['percent_change'].abs().round(1).tolist()
-        pct_counts = Counter(rounded_pcts)
-        most_common_pct, most_common_count = pct_counts.most_common(1)[0]
-        
-        # If 80%+ of changes cluster around the same percentage, it's likely systematic
-        if most_common_count >= len(significant) * 0.8:
-            # Additional check: ensure it's a small percentage (systematic adjustments are typically <2%)
-            if most_common_pct <= 2.0:
-                # Check if all changes are in same direction (systematic adjustments are uniform)
-                # OPTIMIZATION: Replaced slow .iterrows() with fast boolean vectorization (.all())
-                all_same_direction = (significant['share_diff'] > 0).all() or (significant['share_diff'] < 0).all()
-                
-                if all_same_direction:
-                    logger.info(f"🔍 {etf_ticker}: Detected systematic adjustment ({most_common_count}/{len(significant)} changes at ~{most_common_pct:.1f}%) - filtering out")
-                    # Return empty list - these aren't real trading changes
-                    return []
     
-    # Add context
+    # Add context (action is derived from residual sign: new > 0 => BUY, removed < 0 => SELL)
     significant['etf'] = etf_ticker
-    significant['action'] = np.where(significant['share_diff'] > 0, 'BUY', 'SELL')
+    significant['action'] = np.where(significant['residual_shares'] > 0, 'BUY', 'SELL')
     
-    logger.info(f"📊 {etf_ticker}: Found {len(significant)} significant stock changes out of {len(merged)} holdings")
+    if is_active:
+        logger.info(
+            f"📊 {etf_ticker}: Found {len(significant)} significant stock changes out of {len(merged)} holdings "
+            f"(flow {((flow_ratio - 1.0) * 100.0):+.2f}%)"
+        )
     
     return significant.to_dict('records')
 
@@ -1238,6 +1241,7 @@ def log_significant_changes(
     changes: List[Dict],
     etf_ticker: str,
     source_url: Optional[str] = None,
+    snapshot_date: Optional[datetime] = None,
 ):
     """Log significant ETF changes to research_articles.
     
@@ -1245,6 +1249,8 @@ def log_significant_changes(
         repo: Research repository
         changes: List of change dicts
         etf_ticker: ETF ticker
+        source_url: Optional provider URL used as the base for the unique article URL
+        snapshot_date: Snapshot date/datetime used for article URL, title, and published_at
     """
     if not changes:
         return
@@ -1253,35 +1259,71 @@ def log_significant_changes(
     changes = [c for c in changes if is_stock_ticker(str(c.get("ticker", "")))]
     if not changes:
         return
+
+    if snapshot_date is None:
+        snapshot_dt = datetime.now(timezone.utc)
+    elif isinstance(snapshot_date, datetime):
+        snapshot_dt = snapshot_date
+    else:
+        snapshot_dt = datetime.combine(snapshot_date, datetime.min.time(), tzinfo=timezone.utc)
+
+    date_str = snapshot_dt.strftime('%Y-%m-%d')
+    base_url = source_url or f"https://www.google.com/search?q={etf_ticker}+etf+holdings"
+    article_url = f"{base_url}#{etf_ticker}-{date_str}"
     
     # Group by action for cleaner summary
     buys = [c for c in changes if c['action'] == 'BUY']
     sells = [c for c in changes if c['action'] == 'SELL']
+    is_active = etf_ticker in ACTIVE_ETFS
     
-    summary_lines = []
+    flow_pct = float(changes[0].get('flow_pct', 0.0))
+    summary_lines = [f"Fund flow today: {flow_pct:+.2f}% shares across holdings"]
     if buys:
-        top_buys = sorted(buys, key=lambda x: abs(x['share_diff']), reverse=True)[:5]
-        summary_lines.append(f"**Top Buys ({len(buys)} total)**:")
+        top_buys = sorted(
+            buys,
+            key=lambda x: abs(x.get('residual_shares', x.get('share_diff', 0))),
+            reverse=True,
+        )[:5]
+        header = f"\n**Top Buys ({len(buys)} total)**:" if is_active else f"\n**Added to fund ({len(buys)} total)**:"
+        summary_lines.append(header)
         for c in top_buys:
-            summary_lines.append(f"- {c['ticker']}: +{c['share_diff']:,.0f} shares ({c['percent_change']:.1f}%)")
+            if is_active:
+                res_pct = c.get('residual_pct', c.get('percent_change', 0.0))
+                summary_lines.append(
+                    f"- {c['ticker']}: {c['share_diff']:+,.0f} shares ({res_pct:+.1f}% residual)"
+                )
+            else:
+                summary_lines.append(f"- {c['ticker']}: {c['share_diff']:+,.0f} shares")
     
     if sells:
-        top_sells = sorted(sells, key=lambda x: abs(x['share_diff']), reverse=True)[:5]
-        summary_lines.append(f"\n**Top Sells ({len(sells)} total)**:")
+        top_sells = sorted(
+            sells,
+            key=lambda x: abs(x.get('residual_shares', x.get('share_diff', 0))),
+            reverse=True,
+        )[:5]
+        header = f"\n**Top Sells ({len(sells)} total)**:" if is_active else f"\n**Removed from fund ({len(sells)} total)**:"
+        summary_lines.append(header)
         for c in top_sells:
-            summary_lines.append(f"- {c['ticker']}: {c['share_diff']:,.0f} shares ({c['percent_change']:.1f}%)")
+            if is_active:
+                res_pct = c.get('residual_pct', c.get('percent_change', 0.0))
+                summary_lines.append(
+                    f"- {c['ticker']}: {c['share_diff']:+,.0f} shares ({res_pct:+.1f}% residual)"
+                )
+            else:
+                summary_lines.append(f"- {c['ticker']}: {c['share_diff']:+,.0f} shares")
     
     content = "\n".join(summary_lines)
     
     # Save to research_articles
     repo.save_article(
-        title=f"{etf_ticker} Daily Holdings Update",
-        url=source_url or f"https://www.google.com/search?q={etf_ticker}+etf+holdings",
+        title=f"{etf_ticker} Holdings Update {date_str}",
+        url=article_url,
         content=content,
         summary=f"{etf_ticker} made {len(changes)} significant changes today",
         source="ETF Watchtower",
         article_type="ETF Change",
-        tickers=[c['ticker'] for c in changes[:10]]  # Top 10 tickers
+        tickers=[c['ticker'] for c in changes[:10]],  # Top 10 tickers
+        published_at=snapshot_dt,
     )
     
     logger.info(f"📰 Logged {len(changes)} changes to research_articles")
@@ -1416,6 +1458,7 @@ def etf_watchtower_job():
                                 changes,
                                 etf_ticker,
                                 source_url=config.get("url"),
+                                snapshot_date=today,
                             )
                             total_changes += num_changes
                 else:
