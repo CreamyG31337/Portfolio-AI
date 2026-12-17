@@ -55,6 +55,44 @@ _MAX_FETCHES_DEFAULT = 15
 _TOP_PER_HOLDING_DEFAULT = 3
 _SEARCH_LIMIT_DEFAULT = 12
 _SLEEP_BETWEEN_SEARCHES_S = 1.0
+# Give up once this many searches fail in a row. Listing is meant to be free,
+# so a sweep does not stop for one bad name; but a broken egress fails every
+# name, and on 2026-12-17 that cost 8 hours to report "0/99, errors 0".
+_ABORT_AFTER_CONSECUTIVE_SEARCH_ERRORS = 5
+_ABORT_ERROR_CHARS = 200
+
+
+class SweepAborted(RuntimeError):
+    """The sweep stopped early because search itself is not working.
+
+    ``message`` starts with ``aborted:`` and says why; ``summary`` holds the
+    counts reached before the stop, for callers that report them.
+    """
+
+    def __init__(self, message: str, summary: SweepSummary) -> None:
+        super().__init__(message)
+        self.summary = summary
+
+
+def _short_error(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    return text[:_ABORT_ERROR_CHARS] + ("…" if len(text) > _ABORT_ERROR_CHARS else "")
+
+
+def _proxy_problem() -> str | None:
+    """Why the configured YouTube proxy cannot be used, or ``None`` if it can.
+
+    Never raises: an unavailable check must not stop the sweep, because the
+    check only matters when the proxy is broken, and then the searches fail
+    anyway and the consecutive-error abort catches it (more slowly).
+    """
+    try:
+        from yt_captions import proxy_preflight
+
+        return proxy_preflight()
+    except Exception as exc:
+        logger.warning("Proxy preflight unavailable: %s", exc)
+        return None
 
 
 def max_fetches() -> int:
@@ -284,8 +322,20 @@ def sweep_holdings(
     include_funds: bool = False,
     ingest: bool = True,
     sleep_fn: Callable[[float], None] | None = None,
+    proxy_check_fn: Callable[[], str | None] | None = None,
+    abort_after_consecutive_errors: int = _ABORT_AFTER_CONSECUTIVE_SEARCH_ERRORS,
 ) -> SweepSummary:
-    """Search every holding, then land captions for the best unlanded hits."""
+    """Search every holding, then land captions for the best unlanded hits.
+
+    Raises :class:`SweepAborted` (message starting ``aborted:``) instead of
+    returning a summary when search is not working: when the configured egress
+    proxy is dead, when ``abort_after_consecutive_errors`` searches fail in a
+    row, or when every search in the run failed. Those are job failures, not
+    nights with nothing to find.
+
+    ``proxy_check_fn`` returns a reason string when the proxy is unusable, else
+    ``None``; the default checks :envvar:`YOUTUBE_PROXY_URL` once over the network.
+    """
     from yt_holdings_search import search_holding, sweep_max_age_days, targets_from_holdings
 
     search = search_fn or search_holding
@@ -301,6 +351,14 @@ def sweep_holdings(
         return summary
 
     summary.holdings_searched = len(targets)
+
+    # One short request beats 99 long ones. A dead proxy accepts the connection
+    # and then hangs, so each search would burn its full socket timeout.
+    proxy_problem = (proxy_check_fn or _proxy_problem)()
+    if proxy_problem:
+        logger.error("YouTube holdings sweep aborted: %s", proxy_problem)
+        raise SweepAborted(f"aborted: {proxy_problem}", summary)
+
     try:
         from yt_proxy_rotation import preflight
 
@@ -313,16 +371,34 @@ def sweep_holdings(
         fetch_budget,
     )
 
+    consecutive_errors = 0
+    first_error = ""
     for index, target in enumerate(targets):
         try:
-            hits = list(search(target, limit=search_limit, max_age_days=age_limit))[
-                :top_per_holding
-            ]
+            hits = list(
+                search(
+                    target, limit=search_limit, max_age_days=age_limit, raise_on_error=True
+                )
+            )[:top_per_holding]
         except Exception as exc:
             # One bad name must never take the sweep down.
             logger.warning("Search failed for %s: %s", target.ticker, exc)
             summary.errors += 1
+            consecutive_errors += 1
+            first_error = first_error or f"{target.ticker}: {_short_error(exc)}"
             hits = []
+            if abort_after_consecutive_errors > 0 and consecutive_errors >= (
+                abort_after_consecutive_errors
+            ):
+                # Every call goes out the same way, so N failures in a row mean
+                # the egress is broken, not the names.
+                raise SweepAborted(
+                    f"aborted: {consecutive_errors} consecutive search errors "
+                    f"after {index + 1}/{len(targets)} holdings: {first_error}",
+                    summary,
+                ) from exc
+        else:
+            consecutive_errors = 0
         if hits:
             summary.with_confirmed_hits += 1
         summary.results.append(
@@ -347,6 +423,15 @@ def sweep_holdings(
         )
         if index < len(targets) - 1:
             sleep(_SLEEP_BETWEEN_SEARCHES_S)
+
+    if summary.holdings_searched and summary.errors >= summary.holdings_searched:
+        # Fewer holdings than the consecutive-error threshold, and all of them
+        # failed: still a broken run, not a book with nothing on YouTube.
+        raise SweepAborted(
+            f"aborted: every search failed ({summary.errors}/{summary.holdings_searched}): "
+            f"{first_error}",
+            summary,
+        )
 
     if not ingest or fetch_budget <= 0:
         logger.info("YouTube holdings sweep (search only): %s", summary.message)
@@ -481,6 +566,23 @@ def youtube_holdings_sweep_job() -> None:
         except Exception:
             pass
         logger.info("✅ %s", message)
+
+    except SweepAborted as exc:
+        # Search is broken, so this is a failed run even though nothing raised
+        # unexpectedly. Logging it as success is how a dead proxy hid for days.
+        duration_ms = int((time.time() - start_time) * 1000)
+        message = str(exc)
+        try:
+            log_job_execution(JOB_ID, False, message, duration_ms)
+        except Exception as log_error:
+            logger.warning("Failed to log job execution: %s", log_error)
+        logger.error("❌ YouTube holdings sweep %s", message)
+        try:
+            from utils.job_tracking import mark_job_failed
+
+            mark_job_failed(JOB_ID, target_date, None, message, duration_ms=duration_ms)
+        except Exception:
+            pass
 
     except Exception as exc:
         duration_ms = int((time.time() - start_time) * 1000)

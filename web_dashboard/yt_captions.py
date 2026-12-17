@@ -44,6 +44,44 @@ def caption_proxy_url() -> Optional[str]:
     value = (os.environ.get(_PROXY_ENV) or "").strip()
     return value or None
 
+
+# Connectivity check. A 204 with no body, so probing costs no page download and
+# no API quota.
+_PROXY_PROBE_URL = "https://www.youtube.com/generate_204"
+
+
+def proxy_preflight(timeout: float = 10.0) -> str | None:
+    """Why the configured egress proxy cannot be used, or ``None`` if it can.
+
+    ``None`` when no proxy is configured, and when the proxy passes traffic to
+    YouTube. Otherwise a one-line reason, with the proxy address redacted.
+
+    A proxy that is *down* is worse than one that is *blocked*. A blocked exit
+    answers quickly and the caller can rotate it; a dead tunnel still accepts
+    TCP connections on the proxy port and then drops the traffic, so every call
+    made through it hangs until the socket timeout. On 2026-12-17 that turned a
+    99-holding sweep into eight hours of read timeouts. Jobs that will make many
+    calls through the proxy call this once first and give up on a failure.
+    """
+    proxy = caption_proxy_url()
+    if not proxy:
+        return None
+    try:
+        import requests
+
+        requests.get(
+            _PROXY_PROBE_URL,
+            proxies={"http": proxy, "https": proxy},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        reason = str(exc).replace(proxy, "<proxy>") or "no detail"
+        return (
+            f"{_PROXY_ENV} is set but not passing traffic to YouTube "
+            f"({type(exc).__name__}: {reason[:160]})"
+        )
+    return None
+
 CaptionKind = Literal["manual", "auto", "vtt_manual", "vtt_auto"]
 FetchSource = Literal["youtube_transcript_api", "yt_dlp"]
 FailureReason = Literal[

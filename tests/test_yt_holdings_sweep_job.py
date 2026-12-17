@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -9,7 +11,9 @@ import pytest
 
 # sys.path is set up by tests/conftest.py.
 from scheduler.jobs_yt_sweep import (  # noqa: E402
+    SweepAborted,
     SweepSummary,
+    _proxy_problem as real_proxy_problem,
     max_fetches,
     plan_fetches,
     sweep_holdings,
@@ -137,6 +141,9 @@ def patched_holdings(monkeypatch: pytest.MonkeyPatch):
     ]
     monkeypatch.setattr(sweep, "holdings_rows", lambda *a, **k: rows)
     monkeypatch.setattr(sweep, "_owned_tickers", lambda: ["CCO.TO", "OKLO"])
+    # The default proxy check would hit the network. It is exercised with its
+    # own recorder in TestFailFast.
+    monkeypatch.setattr(sweep, "_proxy_problem", lambda: None)
     # The stale check's default metadata lookup would hit the network; an undated
     # result fails open, so tests that don't care about age are unaffected.
     import yt_captions
@@ -371,4 +378,269 @@ class TestSummaryMessage:
     def test_message_reports_skipped_too_old(self) -> None:
         s = SweepSummary(holdings_searched=10, with_confirmed_hits=8, landed=3, skipped_too_old=4)
         assert "skipped_too_old 4" in s.message
+
+
+def _rows(n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "ticker": f"T{i:02d}",
+            "company_name": f"Company {i}",
+            "sector": "Energy",
+        }
+        for i in range(n)
+    ]
+
+
+def _dead(_target, **_k):
+    raise RuntimeError("Read timed out. (read timeout=20.0)")
+
+
+def _alive(target, **_k):
+    return [FakeCandidate(f"v-{target.ticker}")]
+
+
+PROXY_PROBLEM = "YOUTUBE_PROXY_URL is set but not passing traffic to YouTube"
+
+
+@pytest.fixture
+def many_holdings(patched_holdings, monkeypatch: pytest.MonkeyPatch):
+    import scheduler.jobs_yt_sweep as sweep
+
+    rows = _rows(12)
+    monkeypatch.setattr(sweep, "holdings_rows", lambda *a, **k: rows)
+    return rows
+
+
+class TestFailFast:
+    """2026-12-17: a dead egress proxy made every search time out, and the sweep
+    reported `0/99 covered, errors 0` as a success after ~8 hours."""
+
+    def test_the_default_proxy_check_runs_before_searching(
+        self, patched_holdings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scheduler.jobs_yt_sweep as sweep
+
+        checked: list[int] = []
+        monkeypatch.setattr(sweep, "_proxy_problem", lambda: checked.append(1))
+        sweep_holdings(
+            research_repo=FakeRepo(),
+            search_fn=_alive,
+            ingest_fn=lambda _vid, **_k: FakeOutcome("saved"),
+            budget=5,
+            sleep_fn=lambda _s: None,
+        )
+        assert checked == [1]
+
+    def test_an_unavailable_check_does_not_stop_the_sweep(
+        self, patched_holdings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The check only matters when the proxy is broken; then searches fail anyway."""
+        import scheduler.jobs_yt_sweep as sweep
+        import yt_captions
+
+        def boom(*_a: Any, **_k: Any) -> None:
+            raise RuntimeError("requests missing")
+
+        # The fixture swaps the default check out; put the real one back so that
+        # it is the real one being exercised.
+        monkeypatch.setattr(sweep, "_proxy_problem", real_proxy_problem)
+        monkeypatch.setattr(yt_captions, "proxy_preflight", boom)
+        summary = sweep_holdings(
+            research_repo=FakeRepo(),
+            search_fn=_alive,
+            ingest_fn=lambda _vid, **_k: FakeOutcome("saved"),
+            budget=5,
+            sleep_fn=lambda _s: None,
+        )
+        assert summary.with_confirmed_hits == 2
+
+    def test_dead_proxy_aborts_before_any_search(self, patched_holdings) -> None:
+        """One short probe beats 99 searches that each burn their full timeout."""
+        searched: list[str] = []
+
+        def spy(target, **_k):
+            searched.append(target.ticker)
+            return []
+
+        with pytest.raises(SweepAborted, match="^aborted: YOUTUBE_PROXY_URL is set but") as exc:
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=spy,
+                proxy_check_fn=lambda: PROXY_PROBLEM,
+                sleep_fn=lambda _s: None,
+            )
+        assert searched == []
+        assert exc.value.summary.holdings_searched == 2
+
+    def test_five_consecutive_search_errors_abort_the_run(self, many_holdings) -> None:
+        calls: list[str] = []
+
+        def dead(target, **_k):
+            calls.append(target.ticker)
+            raise RuntimeError("Read timed out. (read timeout=20.0)")
+
+        with pytest.raises(SweepAborted) as exc:
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=dead,
+                sleep_fn=lambda _s: None,
+            )
+        message = str(exc.value)
+        assert message.startswith("aborted: 5 consecutive search errors after 5/12 holdings: ")
+        assert "T00: Read timed out" in message
+        assert calls == ["T00", "T01", "T02", "T03", "T04"]  # stopped at the 5th
+        assert exc.value.summary.errors == 5
+
+    def test_errors_broken_by_a_success_do_not_abort(self, many_holdings) -> None:
+        """One bad name must still never take the sweep down."""
+        calls: list[str] = []
+
+        def alternate(target, **_k):
+            calls.append(target.ticker)
+            if len(calls) % 2:
+                raise RuntimeError("boom")
+            return [FakeCandidate(f"v-{target.ticker}")]
+
+        summary = sweep_holdings(
+            research_repo=FakeRepo(),
+            search_fn=alternate,
+            ingest_fn=lambda _vid, **_k: FakeOutcome("saved"),
+            budget=20,
+            sleep_fn=lambda _s: None,
+        )
+        assert len(calls) == 12
+        assert summary.errors == 6
+        assert summary.with_confirmed_hits == 6
+
+    def test_every_search_failing_is_not_a_success(self, patched_holdings) -> None:
+        """Two holdings cannot reach the consecutive threshold; all-failed still is."""
+        with pytest.raises(SweepAborted, match="^aborted: every search failed \\(2/2\\)") as exc:
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=_dead,
+                sleep_fn=lambda _s: None,
+            )
+        assert "CCO.TO: Read timed out" in str(exc.value)
+
+    def test_search_only_runs_abort_too(self, patched_holdings) -> None:
+        with pytest.raises(SweepAborted, match="every search failed"):
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=_dead,
+                ingest=False,
+                sleep_fn=lambda _s: None,
+            )
+
+    def test_abort_threshold_can_be_changed(self, many_holdings) -> None:
+        with pytest.raises(SweepAborted, match="2 consecutive search errors after 2/12"):
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=_dead,
+                sleep_fn=lambda _s: None,
+                abort_after_consecutive_errors=2,
+            )
+
+    def test_a_long_error_is_cut_down_in_the_message(self, patched_holdings) -> None:
+        def verbose(_target, **_k):
+            raise RuntimeError("x" * 5000)
+
+        with pytest.raises(SweepAborted) as exc:
+            sweep_holdings(
+                research_repo=FakeRepo(),
+                search_fn=verbose,
+                sleep_fn=lambda _s: None,
+            )
+        assert len(str(exc.value)) < 400
+
+
+def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attrs: Any) -> types.ModuleType:
+    """Make ``from <name> import <attr>`` resolve to ``attrs`` without importing."""
+    if name in sys.modules:  # already loaded: patch the attributes, restore later
+        for key, value in attrs.items():
+            monkeypatch.setattr(sys.modules[name], key, value, raising=False)
+        return sys.modules[name]
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+class TestJobLogging:
+    """The scheduled wrapper must record an aborted sweep as a failure."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any]]]:
+        calls: dict[str, list[dict[str, Any]]] = {
+            "log": [],
+            "completed": [],
+            "failed": [],
+        }
+        _stub_module(
+            monkeypatch,
+            "scheduler.scheduler_core",
+            log_job_execution=lambda job, success, message, duration_ms: calls["log"].append(
+                {"job": job, "success": success, "message": message}
+            ),
+        )
+        _stub_module(
+            monkeypatch,
+            "utils.job_tracking",
+            mark_job_started=lambda *a, **k: None,
+            mark_job_completed=lambda job, target_date, *a, **k: calls["completed"].append(
+                {"job": job, "message": k.get("message")}
+            ),
+            mark_job_failed=lambda job, target_date, *a, **k: calls["failed"].append(
+                {"job": job, "error": a[1] if len(a) > 1 else k.get("error")}
+            ),
+        )
+        _stub_module(
+            monkeypatch,
+            "research_repository",
+            ResearchRepository=lambda: FakeRepo(),
+        )
+        _stub_module(monkeypatch, "yt_articles", ingest_video=lambda *a, **k: None)
+        _stub_module(
+            monkeypatch,
+            "yt_holdings_search",
+            search_holding=lambda *a, **k: [],
+        )
+        _stub_module(monkeypatch, "ollama_client", get_ollama_client=lambda: None)
+        return calls
+
+    def _run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: SweepSummary | SweepAborted,
+    ) -> None:
+        """Run the scheduled job with ``sweep_holdings`` replaced by ``outcome``."""
+
+        def fake_sweep(**_kwargs: Any) -> SweepSummary:
+            if isinstance(outcome, SweepAborted):
+                raise outcome
+            return outcome
+
+        import scheduler.jobs_yt_sweep as sweep
+
+        monkeypatch.setattr(sweep, "sweep_holdings", fake_sweep)
+        sweep.youtube_holdings_sweep_job()
+
+    def test_aborted_sweep_is_logged_as_failed(
+        self, calls, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._run(monkeypatch, SweepAborted("aborted: proxy is dead", SweepSummary()))
+        assert [(c["success"], c["message"]) for c in calls["log"]] == [
+            (False, "aborted: proxy is dead")
+        ]
+        assert [c["error"] for c in calls["failed"]] == ["aborted: proxy is dead"]
+        assert calls["completed"] == []
+
+    def test_completed_sweep_is_still_logged_as_success(
+        self, calls, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        summary = SweepSummary(holdings_searched=99, with_confirmed_hits=9, landed=3)
+        self._run(monkeypatch, summary)
+        assert [c["success"] for c in calls["log"]] == [True]
+        assert calls["failed"] == []
+        assert [c["message"] for c in calls["completed"]] == [summary.message]
 

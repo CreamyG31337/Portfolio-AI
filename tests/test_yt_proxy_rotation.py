@@ -66,6 +66,59 @@ class TestConfiguration:
             rot.rotate_exit()
 
 
+class TestProxyPreflight:
+    """2026-12-17: Gluetun's tunnel was down, so its proxy port accepted every
+    connection and then dropped the traffic. Each search hung for its full
+    socket timeout and a 99-holding sweep took eight hours to find nothing."""
+
+    PROXY = "http://10.8.0.1:8888"
+
+    def test_no_proxy_configured_makes_no_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import requests
+
+        calls: list[str] = []
+        monkeypatch.setattr(requests, "get", lambda url, **_k: calls.append(url))
+        monkeypatch.delenv("YOUTUBE_PROXY_URL", raising=False)
+        assert yt_captions.proxy_preflight() is None
+        assert calls == []
+
+    def test_a_proxy_that_passes_traffic_is_fine(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import requests
+
+        monkeypatch.setenv("YOUTUBE_PROXY_URL", self.PROXY)
+        seen: dict[str, Any] = {}
+
+        def fake_get(url: str, **kwargs: Any) -> Any:
+            seen.update(url=url, **kwargs)
+            return requests.Response()
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        assert yt_captions.proxy_preflight() is None
+        assert seen["url"].startswith("https://www.youtube.com/")
+        assert seen["proxies"] == {"http": self.PROXY, "https": self.PROXY}
+
+    def test_a_dead_proxy_is_reported_without_its_address(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import requests
+
+        monkeypatch.setenv("YOUTUBE_PROXY_URL", self.PROXY)
+
+        def hang(*_a: Any, **_k: Any) -> Any:
+            raise requests.exceptions.ReadTimeout(
+                f"HTTPSConnectionPool(host='www.youtube.com', port=443): "
+                f"Read timed out. (proxy={self.PROXY} read timeout=10)"
+            )
+
+        monkeypatch.setattr(requests, "get", hang)
+        problem = yt_captions.proxy_preflight(timeout=10.0)
+        assert problem is not None
+        assert "YOUTUBE_PROXY_URL is set but not passing traffic" in problem
+        assert "ReadTimeout" in problem
+        assert self.PROXY not in problem
+        assert "<proxy>" in problem
+
+
 class TestPreflight:
     """A misconfigured mode must be visible at job start, not during a block."""
 

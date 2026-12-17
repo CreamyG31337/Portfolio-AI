@@ -3,7 +3,7 @@ Job Retry Watchdog
 ==================
 
 Periodic watchdog job that:
-1. Detects stale running jobs (container restart)
+1. Detects running jobs left over from a container restart
 2. Detects recent failed jobs
 3. Processes retry queue
 4. Validates data for critical jobs
@@ -11,7 +11,7 @@ Periodic watchdog job that:
 
 import logging
 import time
-from datetime import datetime, timedelta, date, time as dt_time
+from datetime import datetime, timedelta, date, time as dt_time, timezone
 from typing import Optional, Dict, Any, List
 import sys
 from pathlib import Path
@@ -106,6 +106,35 @@ from utils.market_holidays import MarketHolidays
 
 logger = logging.getLogger(__name__)
 
+# When this process started. ``jobs.py`` imports this module during scheduler
+# setup, before the scheduler runs any job, and ``started_at`` is written with
+# the same container clock (``mark_job_started``), so a 'running' row with
+# ``started_at >= _PROCESS_STARTED_AT`` was started by *this* process.
+# ``cleanup_stale_running_jobs`` (scheduler_core) already failed everything the
+# previous process left behind.
+_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+
+# A job this old is probably a leaked 'running' row. It is still not marked
+# failed: this process started it, so a restart cannot be the reason.
+_LONG_RUNNING_WARN_AFTER = timedelta(hours=12)
+
+
+def _parse_started_at(value: Any) -> datetime | None:
+    """``started_at`` from a ``job_executions`` row as an aware UTC datetime."""
+    if not value:
+        return None
+    try:
+        started_dt = (
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if isinstance(value, str)
+            else value
+        )
+        if started_dt.tzinfo is None:
+            return started_dt.replace(tzinfo=timezone.utc)
+        return started_dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
 
 def watchdog_job() -> None:
     """
@@ -162,74 +191,79 @@ def watchdog_job() -> None:
 
 def detect_stale_running_jobs() -> None:
     """
-    Find jobs with status='running' older than 1 hour (likely container restart).
+    Find 'running' jobs that cannot still be running (container restart).
     Mark as failed and add to retry queue if calculation job.
+
+    Only jobs that started *before this process did* count. Age alone is not
+    evidence: the YouTube holdings sweep legitimately runs for hours, and a
+    1-hour cutoff relabelled it "Container restarted" every night while it was
+    still working. Jobs this process started are left alone whatever their age,
+    with a warning once they pass 12 hours.
     """
     try:
         from supabase_client import SupabaseClient
         client = SupabaseClient(use_service_role=True)
-        
-        # Find stale running jobs (older than 1 hour)
-        from datetime import timezone
-        cutoff_time = datetime.now(timezone.utc).timestamp() - (1 * 3600)  # 1 hour ago
-        cutoff_dt = datetime.fromtimestamp(cutoff_time, tz=timezone.utc)
-        
+
+        # Find running jobs older than 1 hour (the minimum age a leaked row can have)
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=1)
+
         result = client.supabase.table("job_executions")\
             .select("id, job_name, target_date, fund_name, started_at")\
             .eq("status", "running")\
             .lt("started_at", cutoff_dt.isoformat())\
             .execute()
-        
+
         if not result.data:
             return
-        
-        logger.warning(f"Found {len(result.data)} stale running job(s)")
-        
+
+        logger.warning(f"Found {len(result.data)} running job(s) older than 1 hour")
+
+        now = datetime.now(timezone.utc)
+        alive = 0
         for job in result.data:
             row_id = job.get("id")
             job_name = job['job_name']
             target_date_str = job.get('target_date')
             fund_name = job.get('fund_name') or None
-            started_at_str = job.get('started_at')
-            
+            started_dt = _parse_started_at(job.get('started_at'))
+
+            if started_dt is not None and started_dt >= _PROCESS_STARTED_AT:
+                # Started by this process, so it is still in flight (or leaked a
+                # row). Either way "Container restarted" would be false.
+                alive += 1
+                ran_for = now - started_dt
+                if ran_for > _LONG_RUNNING_WARN_AFTER:
+                    logger.warning(
+                        f"  {job_name} has been running for {ran_for.total_seconds() / 3600:.1f} "
+                        f"hours (started {started_dt.isoformat()}); started by this process, "
+                        f"so it is not marked as interrupted"
+                    )
+                continue
+
             if not target_date_str:
                 logger.warning(f"  Skipping {job_name} - no target_date")
                 continue
-            
+
             try:
                 target_date = datetime.fromisoformat(target_date_str).date()
             except Exception:
                 logger.warning(f"  Skipping {job_name} - invalid target_date: {target_date_str}")
                 continue
-            
+
             # Calculate duration if started_at is available
             duration_info = ""
-            if started_at_str:
-                try:
-                    if isinstance(started_at_str, str):
-                        started_dt = datetime.fromisoformat(started_at_str.replace('Z', '+00:00'))
-                    else:
-                        started_dt = started_at_str
-                    
-                    if started_dt.tzinfo is None:
-                        started_dt = started_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        started_dt = started_dt.astimezone(timezone.utc)
-                    
-                    now = datetime.now(timezone.utc)
-                    duration_seconds = (now - started_dt).total_seconds()
-                    duration_minutes = duration_seconds / 60
-                    duration_hours = duration_minutes / 60
-                    
-                    if duration_hours >= 1:
-                        duration_info = f" (ran for {duration_hours:.1f} hours)"
-                    elif duration_minutes >= 1:
-                        duration_info = f" (ran for {duration_minutes:.1f} minutes)"
-                    else:
-                        duration_info = f" (ran for {duration_seconds:.0f} seconds)"
-                except Exception as e:
-                    logger.debug(f"Could not calculate duration for {job_name}: {e}")
-            
+            if started_dt is not None:
+                duration_seconds = (now - started_dt).total_seconds()
+                duration_minutes = duration_seconds / 60
+                duration_hours = duration_minutes / 60
+
+                if duration_hours >= 1:
+                    duration_info = f" (ran for {duration_hours:.1f} hours)"
+                elif duration_minutes >= 1:
+                    duration_info = f" (ran for {duration_minutes:.1f} minutes)"
+                else:
+                    duration_info = f" (ran for {duration_seconds:.0f} seconds)"
+
             # Mark as failed in job_executions
             error_message = f"Container restarted - job interrupted{duration_info}"
             try:
@@ -275,7 +309,10 @@ def detect_stale_running_jobs() -> None:
                     logger.info(f"  📝 Added {job_name} {target_date} to retry queue")
                 except Exception as e:
                     logger.error(f"  ❌ Failed to add {job_name} to retry queue: {e}")
-        
+
+        if alive:
+            logger.info(f"  {alive} of them started in this process and were left running")
+
     except Exception as e:
         logger.warning(f"Failed to detect stale running jobs: {e}")
 

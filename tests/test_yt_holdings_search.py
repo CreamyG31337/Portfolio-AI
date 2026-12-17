@@ -248,6 +248,15 @@ class TestSearchHolding:
 
         assert search_holding(TECK, search_fn=boom) == []
 
+    def test_raise_on_error_tells_broken_search_from_no_hits(self) -> None:
+        """`[]` for a timeout is how a dead proxy read as "nothing on YouTube"."""
+
+        def boom(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError("Read timed out")
+
+        with pytest.raises(RuntimeError, match="Read timed out"):
+            search_holding(TECK, search_fn=boom, raise_on_error=True)
+
     def test_query_uses_company_name_not_symbol(self) -> None:
         seen: dict[str, Any] = {}
 

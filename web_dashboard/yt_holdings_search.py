@@ -339,11 +339,18 @@ def search_holding(
     limit: int = 12,
     search_fn: Callable[..., Sequence[Any]] | None = None,
     max_age_days: int | None = None,
+    raise_on_error: bool = False,
 ) -> list[Candidate]:
     """Search YouTube for one holding and return ranked, confirmed candidates.
 
     Listing only — costs no caption quota. Caption fetch is the caller's decision,
     made against a ranked list rather than a raw search page.
+
+    A failed listing returns ``[]`` by default, which is indistinguishable from
+    "nothing on YouTube about this one". ``raise_on_error`` re-raises instead, for
+    callers that sweep many holdings and must be able to tell "no hits" from
+    "search is broken" — a sweep that counted failures as misses reported
+    ``0/99, errors 0`` for a week while every call was timing out.
     """
     if search_fn is None:
         from yt_captions import list_search_videos as search_fn  # type: ignore
@@ -361,6 +368,8 @@ def search_holding(
             listings = search_fn(query, limit=limit, max_limit=limit)
         except Exception as exc:
             logger.warning("Search failed for %s (%s): %s", target.ticker, query, exc)
+            if raise_on_error:
+                raise
             return []
         hits = rank(
             evaluate_listing(item, target, max_age_days=effective_max_age)
