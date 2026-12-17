@@ -42,14 +42,34 @@ LEGACY_BASE = "https://www.reddit.com"
 TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
 CONNECTIVITY_PROBE_PATH = "/r/wallstreetbets/hot"
 MAX_RETRY_AFTER_SECONDS = 30
+NETWORK_SECURITY_BLOCK_MARKER = "blocked by network security"
+NETWORK_SECURITY_BLOCK_MESSAGE = (
+    'Reddit blocked this server (HTTP 403 "blocked by network security") '
+    "— Reddit blocks non-browser clients; a fresh cookie won't fix it "
+    "(new Data API apps need Reddit's approval)"
+)
+
+
+def _is_network_security_block(status_code: int | None, body: object) -> bool:
+    """Return True when Reddit returns HTTP 403 with its network-security block page."""
+    if status_code != 403 or not isinstance(body, str):
+        return False
+    return NETWORK_SECURITY_BLOCK_MARKER in body.lower()
 
 
 class RedditApiError(Exception):
     """Raised when Reddit returns a non-recoverable API error."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        blocked: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.blocked = blocked
 
 
 @dataclass
@@ -62,6 +82,7 @@ class RedditRequestResult:
     rate_limited: bool
     used_rss: bool = False
     used_cookies: bool = False
+    blocked: bool = False
 
 
 @dataclass
@@ -75,6 +96,7 @@ class RedditConnectivityStatus:
     rate_limited: bool
     auth_failed: bool
     message: str
+    blocked: bool = False
 
 
 def _truthy_env(name: str) -> bool:
@@ -240,9 +262,16 @@ class RedditClient:
             timeout=15,
         )
         if response.status_code != 200:
+            blocked = _is_network_security_block(
+                response.status_code,
+                getattr(response, "text", None),
+            )
             raise RedditApiError(
-                f"Reddit OAuth token request failed ({response.status_code})",
+                NETWORK_SECURITY_BLOCK_MESSAGE
+                if blocked
+                else f"Reddit OAuth token request failed ({response.status_code})",
                 status_code=response.status_code,
+                blocked=blocked,
             )
 
         data = response.json()
@@ -294,18 +323,28 @@ class RedditClient:
             )
 
         if status_code != 200:
-            _log_reddit_http_error(
-                path=path,
-                status_code=status_code,
-                used_oauth=use_oauth,
-                response=response,
-            )
+            blocked = _is_network_security_block(status_code, getattr(response, "text", None))
+            if blocked:
+                logger.warning(
+                    "Reddit blocked by network security path=%s oauth=%s status=403 (%s)",
+                    path,
+                    use_oauth,
+                    _format_rate_limit_headers(response),
+                )
+            else:
+                _log_reddit_http_error(
+                    path=path,
+                    status_code=status_code,
+                    used_oauth=use_oauth,
+                    response=response,
+                )
             return RedditRequestResult(
                 status_code=status_code,
                 payload=None,
                 used_oauth=use_oauth,
                 rate_limited=False,
                 used_cookies=used_cookies,
+                blocked=blocked,
             )
 
         try:
@@ -415,7 +454,7 @@ class RedditClient:
         )
 
         active_cookies = cookies
-        if result.status_code in (401, 403) and reddit_password_configured():
+        if result.status_code in (401, 403) and not result.blocked and reddit_password_configured():
             logger.info("Reddit session rejected — re-logging in with username/password")
             reset_reddit_cookie_cache()
             fresh = load_reddit_cookies()
@@ -479,6 +518,15 @@ class RedditClient:
             )
         except Exception as exc:
             logger.debug("Reddit FlareSolverr fallback error for %s: %s", url, exc)
+            if NETWORK_SECURITY_BLOCK_MARKER in str(exc).lower():
+                return RedditRequestResult(
+                    status_code=403,
+                    payload=None,
+                    used_oauth=False,
+                    rate_limited=False,
+                    used_cookies=True,
+                    blocked=True,
+                )
             return None
 
         if not isinstance(payload, dict):
@@ -689,6 +737,17 @@ def check_reddit_connectivity(client: RedditClient | None = None) -> RedditConne
         result = reddit.get_json(CONNECTIVITY_PROBE_PATH, params={"limit": 1})
     except RedditApiError as exc:
         status_code = exc.status_code
+        if exc.blocked:
+            return RedditConnectivityStatus(
+                ok=False,
+                oauth_configured=oauth_configured,
+                cookie_configured=cookie_configured,
+                status_code=status_code,
+                rate_limited=False,
+                auth_failed=False,
+                blocked=True,
+                message=str(exc) or NETWORK_SECURITY_BLOCK_MESSAGE,
+            )
         auth_failed = status_code in (401, 403) if status_code is not None else True
         return RedditConnectivityStatus(
             ok=False,
@@ -719,6 +778,18 @@ def check_reddit_connectivity(client: RedditClient | None = None) -> RedditConne
             rate_limited=True,
             auth_failed=False,
             message="Reddit rate limited (429) during connectivity probe",
+        )
+
+    if bool(getattr(result, "blocked", False)):
+        return RedditConnectivityStatus(
+            ok=False,
+            oauth_configured=oauth_configured,
+            cookie_configured=cookie_configured,
+            status_code=result.status_code or 403,
+            rate_limited=False,
+            auth_failed=False,
+            blocked=True,
+            message=NETWORK_SECURITY_BLOCK_MESSAGE,
         )
 
     if result.status_code in (401, 403):

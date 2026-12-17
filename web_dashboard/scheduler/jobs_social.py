@@ -87,6 +87,8 @@ def _build_social_sentiment_summary(
     reddit_429_count: int,
     reddit_auth_fail_count: int,
     duration_min: float,
+    reddit_blocked_count: int = 0,
+    reddit_skip_reason: str | None = None,
 ) -> str:
     """Build a precise social sentiment completion message."""
 
@@ -95,10 +97,16 @@ def _build_social_sentiment_summary(
         f"({success_count} ok, {error_count} errors, {no_data_count} no-data, "
         f"{per_ticker_timeout_count} per-ticker-timeouts"
     )
+    reddit_parts: list[str] = []
     if reddit_429_count or reddit_auth_fail_count:
-        message = (
-            f"{message}; reddit 429={reddit_429_count}, reddit auth_fail={reddit_auth_fail_count}"
-        )
+        reddit_parts.append(f"reddit 429={reddit_429_count}")
+        reddit_parts.append(f"reddit auth_fail={reddit_auth_fail_count}")
+    if reddit_blocked_count:
+        reddit_parts.append(f"reddit blocked={reddit_blocked_count}")
+    if reddit_skip_reason:
+        reddit_parts.append(reddit_skip_reason)
+    if reddit_parts:
+        message = f"{message}; {', '.join(reddit_parts)}"
     message = f"{message})"
     if skipped_count:
         message = f"{message}. Job cap reached - {skipped_count} tickers deferred to next run"
@@ -197,9 +205,18 @@ def fetch_social_sentiment_job() -> None:
 
         from reddit_client import check_reddit_connectivity
 
+        reddit_blocked_count = 0
+        reddit_skip_reason: str | None = None
         reddit_status = check_reddit_connectivity()
         if reddit_status.ok:
             logger.info("✅ %s", reddit_status.message)
+        elif getattr(reddit_status, "blocked", False):
+            reddit_blocked_count += 1
+            reddit_skip_reason = "reddit skipped after block"
+            logger.warning(
+                "🚫 Reddit blocked by network security — skipping Reddit for this run: %s",
+                reddit_status.message,
+            )
         else:
             logger.error(
                 "❌ Reddit unavailable: %s (status=%s)",
@@ -207,7 +224,7 @@ def fetch_social_sentiment_job() -> None:
                 reddit_status.status_code,
             )
 
-        if not service.reddit.oauth_enabled:
+        if not service.reddit.oauth_enabled and reddit_skip_reason is None:
             warm_stats = service.reddit.warm_sentiment_feed_cache()
             logger.info(
                 "Reddit RSS cache: %s/%s subs warmed, %s posts cached (%s rate-limited)",
@@ -267,8 +284,10 @@ def fetch_social_sentiment_job() -> None:
         ticker_timeout_tickers: list[str] = []
         skipped_tickers: list[str] = []
         attempted_count = 0
+        REDDIT_CONSECUTIVE_429_LIMIT = 3
         reddit_429_count = 0
         reddit_auth_fail_count = 0
+        consecutive_reddit_429 = 0
         
         # Overall job timeout: 50 minutes (leave 10 min buffer before next run)
         MAX_JOB_DURATION = 50 * 60  # 50 minutes in seconds
@@ -306,7 +325,9 @@ def fetch_social_sentiment_job() -> None:
                     # waits for StockTwits, so it gets the whole budget.
                     remaining_time = MAX_TICKER_DURATION - (time.time() - ticker_start) - 10
                     reddit_future = None
-                    if remaining_time < 30:  # Need at least 30s for Reddit
+                    if reddit_skip_reason is not None:
+                        pass
+                    elif remaining_time < 30:  # Need at least 30s for Reddit
                         logger.warning(f"⏱️  Not enough time for Reddit fetch for {ticker} (only {remaining_time:.1f}s remaining)")
                     else:
                         reddit_future = fetch_pool.submit(
@@ -334,8 +355,29 @@ def fetch_social_sentiment_job() -> None:
                             reddit_data = reddit_future.result()
                             if reddit_data:
                                 error_codes = reddit_data.get("reddit_error_codes") or []
+                                if "blocked" in error_codes:
+                                    reddit_blocked_count += 1
+                                    if reddit_skip_reason is None:
+                                        reddit_skip_reason = "reddit skipped after block"
+                                        logger.warning(
+                                            "🚫 Reddit blocked by network security — skipping Reddit for remaining tickers in this run"
+                                        )
                                 if "429" in error_codes:
                                     reddit_429_count += 1
+                                    consecutive_reddit_429 += 1
+                                    if (
+                                        reddit_skip_reason is None
+                                        and consecutive_reddit_429 >= REDDIT_CONSECUTIVE_429_LIMIT
+                                    ):
+                                        reddit_skip_reason = (
+                                            f"reddit skipped after {REDDIT_CONSECUTIVE_429_LIMIT} consecutive 429s"
+                                        )
+                                        logger.warning(
+                                            "⏱️  Reddit returned %s consecutive 429s — skipping Reddit for remaining tickers in this run",
+                                            consecutive_reddit_429,
+                                        )
+                                else:
+                                    consecutive_reddit_429 = 0
                                 if "auth_failed" in error_codes:
                                     reddit_auth_fail_count += 1
                                 service.save_metrics(
@@ -383,6 +425,8 @@ def fetch_social_sentiment_job() -> None:
             skipped_count=skipped_count,
             reddit_429_count=reddit_429_count,
             reddit_auth_fail_count=reddit_auth_fail_count,
+            reddit_blocked_count=reddit_blocked_count,
+            reddit_skip_reason=reddit_skip_reason,
             duration_min=duration_min,
         )
 

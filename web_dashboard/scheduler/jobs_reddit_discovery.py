@@ -63,7 +63,12 @@ def subreddit_scanner_job() -> None:
                     job_id, target_date, None, [], duration_ms=duration_ms, message=message
                 )
                 return
-            if reddit_status.auth_failed and reddit_status.oauth_configured:
+            if reddit_status.blocked:
+                message = (
+                    "Reddit blocked by network security — subreddit scanner skipped: "
+                    f"{reddit_status.message}"
+                )
+            elif reddit_status.auth_failed and reddit_status.oauth_configured:
                 message = (
                     f"Reddit OAuth failed — subreddit scanner skipped: {reddit_status.message} "
                     f"(status={reddit_status.status_code})"

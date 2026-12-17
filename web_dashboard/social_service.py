@@ -559,6 +559,9 @@ class SocialSentimentService:
                             if result.rate_limited:
                                 reddit_errors.append("429")
                                 break
+                            if getattr(result, "blocked", False):
+                                reddit_errors.append("blocked")
+                                break
                             if result.payload is None:
                                 continue
                             all_posts.extend(
@@ -606,6 +609,16 @@ class SocialSentimentService:
                             continue
 
                         if result.payload is None:
+                            if getattr(result, "blocked", False):
+                                logger.warning(
+                                    "Reddit search blocked by network security for %s query=%s status=%s oauth=%s",
+                                    ticker,
+                                    query,
+                                    result.status_code,
+                                    result.used_oauth,
+                                )
+                                reddit_errors.append("blocked")
+                                break
                             log_fn = (
                                 logger.error
                                 if result.used_oauth and result.status_code in (401, 403, 429)
@@ -647,7 +660,14 @@ class SocialSentimentService:
                     if self.reddit.cookie_enabled
                     else "oauth"
                 )
-                if "429" in reddit_errors:
+                if "blocked" in reddit_errors:
+                    logger.error(
+                        "Reddit blocked by network security for %s (transport=%s): %s",
+                        ticker,
+                        transport,
+                        ", ".join(sorted(set(reddit_errors))),
+                    )
+                elif "429" in reddit_errors:
                     logger.error(
                         "Reddit rate limited for %s (transport=%s): %s",
                         ticker,

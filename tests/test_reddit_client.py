@@ -449,3 +449,174 @@ def test_password_login_used_when_no_cookie_file(monkeypatch):
     login_mock.assert_called_once()
     assert result.status_code == 200
     assert result.used_cookies is True
+
+
+def test_check_reddit_connectivity_403_network_security_block(monkeypatch):
+    from reddit_client import RedditClient, check_reddit_connectivity
+
+    monkeypatch.setenv("REDDIT_COOKIES_JSON", '{"reddit_session": "abc123"}')
+    client = RedditClient(min_interval=0)
+
+    blocked_resp = MagicMock()
+    blocked_resp.status_code = 403
+    blocked_resp.headers = {}
+    blocked_resp.text = (
+        "<html><body>You've been BLOCKED BY NETWORK SECURITY. "
+        "If you think you've been blocked by mistake, file a ticket.</body></html>"
+    )
+
+    with patch.object(client._cookie_session, "get", return_value=blocked_resp), patch(
+        "web_fetch_client.get_flaresolverr_url", return_value=""
+    ):
+        status = check_reddit_connectivity(client)
+
+    assert status.ok is False
+    assert status.status_code == 403
+    assert status.blocked is True
+    assert status.auth_failed is False
+    assert "blocked by network security" in status.message.lower()
+    assert "re-export" not in status.message.lower()
+
+
+def test_check_reddit_connectivity_plain_403_is_auth_failed(monkeypatch):
+    from reddit_client import RedditClient, check_reddit_connectivity
+
+    monkeypatch.setenv("REDDIT_COOKIES_JSON", '{"reddit_session": "abc123"}')
+    client = RedditClient(min_interval=0)
+
+    forbidden_resp = MagicMock()
+    forbidden_resp.status_code = 403
+    forbidden_resp.headers = {}
+    forbidden_resp.text = '{"message": "Forbidden", "error": 403}'
+
+    with patch.object(client._cookie_session, "get", return_value=forbidden_resp), patch(
+        "web_fetch_client.get_flaresolverr_url", return_value=""
+    ):
+        status = check_reddit_connectivity(client)
+
+    assert status.ok is False
+    assert status.status_code == 403
+    assert status.blocked is False
+    assert status.auth_failed is True
+    assert "re-export" in status.message.lower()
+
+
+def test_flaresolverr_failure_preserves_blocked_flag(monkeypatch):
+    from reddit_client import RedditClient, check_reddit_connectivity
+
+    monkeypatch.setenv("REDDIT_COOKIES_JSON", '{"reddit_session": "abc123"}')
+    client = RedditClient(min_interval=0)
+
+    blocked_resp = MagicMock()
+    blocked_resp.status_code = 403
+    blocked_resp.headers = {}
+    blocked_resp.text = "<html>You've been blocked by network security.</html>"
+
+    fake_fetch_client = MagicMock()
+    fake_fetch_client.fetch_json_via_flaresolverr.return_value = None
+
+    with patch.object(client._cookie_session, "get", return_value=blocked_resp), patch(
+        "web_fetch_client.get_flaresolverr_url", return_value="http://flare.test:8191"
+    ), patch("web_fetch_client.get_web_fetch_client", return_value=fake_fetch_client):
+        status = check_reddit_connectivity(client)
+
+    fake_fetch_client.fetch_json_via_flaresolverr.assert_called_once()
+    assert status.blocked is True
+    assert status.auth_failed is False
+
+
+def test_oauth_token_403_network_security_block(monkeypatch):
+    from reddit_client import RedditClient, check_reddit_connectivity
+
+    monkeypatch.setenv("REDDIT_CLIENT_ID", "id")
+    monkeypatch.setenv("REDDIT_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("REDDIT_USERNAME", "bot")
+    monkeypatch.setenv("REDDIT_PASSWORD", "pass")
+
+    client = RedditClient(min_interval=0)
+    token_resp = MagicMock()
+    token_resp.status_code = 403
+    token_resp.text = "<html>You've been blocked by network security.</html>"
+
+    with patch("reddit_client.requests.post", return_value=token_resp):
+        status = check_reddit_connectivity(client)
+
+    assert status.ok is False
+    assert status.blocked is True
+    assert status.auth_failed is False
+
+
+def test_subreddit_scanner_reports_blocked_by_network_security():
+    from reddit_client import RedditConnectivityStatus
+    from scheduler.jobs_reddit_discovery import subreddit_scanner_job
+
+    blocked_status = RedditConnectivityStatus(
+        ok=False,
+        oauth_configured=False,
+        cookie_configured=True,
+        status_code=403,
+        rate_limited=False,
+        auth_failed=False,
+        blocked=True,
+        message='Reddit blocked this server (HTTP 403 "blocked by network security")',
+    )
+
+    with patch("utils.job_tracking.mark_job_started"), patch(
+        "utils.job_tracking.mark_job_completed"
+    ) as mark_completed, patch(
+        "utils.job_tracking.mark_job_failed"
+    ) as mark_failed, patch(
+        "scheduler.scheduler_core.log_job_execution"
+    ) as log_exec, patch(
+        "reddit_client.check_reddit_connectivity_with_retry",
+        return_value=blocked_status,
+    ):
+        subreddit_scanner_job()
+
+    mark_completed.assert_not_called()
+    mark_failed.assert_called_once()
+    failed_message = mark_failed.call_args.args[3]
+    assert failed_message == (
+        "Reddit blocked by network security — subreddit scanner skipped: "
+        'Reddit blocked this server (HTTP 403 "blocked by network security")'
+    )
+    assert "session expired" not in failed_message.lower()
+    assert log_exec.call_args.kwargs["success"] is False
+
+
+def test_fetch_reddit_sentiment_records_blocked_separately_and_stops_queries():
+    from reddit_client import RedditRequestResult
+    from social_service import SocialSentimentService
+
+    service = SocialSentimentService.__new__(SocialSentimentService)
+    service.ollama = None
+    calls = 0
+
+    class FakeReddit:
+        oauth_enabled = False
+        cookie_enabled = True
+        rss_enabled = False
+
+        @staticmethod
+        def check_robots_allowed(_url: str) -> bool:
+            return True
+
+        @staticmethod
+        def get_json(_path: str, *, params=None):
+            nonlocal calls
+            calls += 1
+            return RedditRequestResult(
+                status_code=403,
+                payload=None,
+                used_oauth=False,
+                rate_limited=False,
+                used_cookies=True,
+                blocked=True,
+            )
+
+    service.reddit = FakeReddit()
+    result = service.fetch_reddit_sentiment("NVDA", max_duration=30)
+
+    assert calls == 1
+    assert result["volume"] == 0
+    assert result["reddit_error_codes"] == ["blocked"]

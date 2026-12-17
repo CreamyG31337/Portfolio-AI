@@ -173,7 +173,11 @@ def manual_instructions() -> None:
     print("\n4. Save to project root as reddit_cookies.json (gitignored)")
     print("   Or set REDDIT_COOKIES_FILE / REDDIT_COOKIES_JSON in web_dashboard/.env")
     print("\n5. Test: python web_dashboard/scripts/test_reddit_search.py")
-    print("\nCookies expire after a few days — re-export when jobs fail with 403.")
+    print(
+        "\nreddit_session cookies last about 6 months — re-export when jobs fail with 401/403 "
+        "(session expired). Note: a 403 saying 'blocked by network security' is a server/IP "
+        "bot block and is not fixed by re-exporting cookies."
+    )
     print("=" * 60 + "\n")
 
 

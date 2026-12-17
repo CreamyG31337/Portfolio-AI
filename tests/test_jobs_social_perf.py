@@ -218,3 +218,76 @@ def test_job_leaves_flaresolverr_enabled_when_healthy():
     _run_job(svc, flaresolverr_healthy=True)
 
     assert svc.flaresolverr_available is True
+
+
+def test_job_skips_reddit_for_remaining_tickers_after_block(caplog):
+    import logging
+
+    svc = _fake_service(["AAA", "BBB", "CCC"])
+    svc.fetch_stocktwits_sentiment.return_value = {
+        "volume": 2,
+        "bull_bear_ratio": 1.0,
+        "raw_data": None,
+    }
+    reddit_calls = []
+
+    def reddit(ticker, max_duration=None):
+        reddit_calls.append(ticker)
+        return {"volume": 0, "sentiment_label": "NEUTRAL", "reddit_error_codes": ["blocked"]}
+
+    svc.fetch_reddit_sentiment.side_effect = reddit
+
+    with caplog.at_level(logging.WARNING):
+        log_exec, mark_completed, mark_failed = _run_job(svc)
+
+    assert reddit_calls == ["AAA"]
+    assert svc.fetch_stocktwits_sentiment.call_count == 3
+    mark_completed.assert_called_once()
+    mark_failed.assert_not_called()
+
+    message = log_exec.call_args.kwargs["message"]
+    assert "3 ok, 0 errors, 0 no-data" in message
+    assert "reddit blocked=1" in message
+    assert "reddit skipped after block" in message
+    assert "auth_fail" not in message
+
+    skip_logs = [
+        r for r in caplog.records if "skipping reddit for remaining tickers" in r.message.lower()
+    ]
+    assert len(skip_logs) == 1
+
+
+def test_job_skips_reddit_after_three_consecutive_429s(caplog):
+    import logging
+
+    svc = _fake_service(["AAA", "BBB", "CCC", "DDD", "EEE"])
+    svc.fetch_stocktwits_sentiment.return_value = {
+        "volume": 1,
+        "bull_bear_ratio": 0.5,
+        "raw_data": None,
+    }
+    reddit_calls = []
+
+    def reddit(ticker, max_duration=None):
+        reddit_calls.append(ticker)
+        return {"volume": 0, "sentiment_label": "NEUTRAL", "reddit_error_codes": ["429"]}
+
+    svc.fetch_reddit_sentiment.side_effect = reddit
+
+    with caplog.at_level(logging.WARNING):
+        log_exec, mark_completed, mark_failed = _run_job(svc)
+
+    assert reddit_calls == ["AAA", "BBB", "CCC"]
+    assert svc.fetch_stocktwits_sentiment.call_count == 5
+    mark_completed.assert_called_once()
+    mark_failed.assert_not_called()
+
+    message = log_exec.call_args.kwargs["message"]
+    assert "5 ok, 0 errors, 0 no-data" in message
+    assert "reddit 429=3" in message
+    assert "reddit skipped after 3 consecutive 429s" in message
+
+    skip_logs = [
+        r for r in caplog.records if "skipping reddit for remaining tickers" in r.message.lower()
+    ]
+    assert len(skip_logs) == 1
