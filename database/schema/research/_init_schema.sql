@@ -19,6 +19,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i tables/congress_trade_sessions.sql
 \i tables/congress_trades_analysis.sql
 \i tables/etf_holdings_log.sql
+\i tables/etf_detected_changes.sql
 \i tables/extracted_tickers.sql
 \i tables/market_relationships.sql
 \i tables/newsletters.sql

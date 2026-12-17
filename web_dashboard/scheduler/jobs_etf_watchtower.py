@@ -984,6 +984,7 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
     # Significant if new, removed, or (for active ETFs) residual exceeds both thresholds
     is_new = (merged['shares_prev'] == 0) & (merged['shares_now'] > 0)
     is_removed = (merged['shares_prev'] > 0) & (merged['shares_now'] == 0)
+    merged['kind'] = np.where(is_new, 'new', np.where(is_removed, 'removed', 'residual'))
     is_residual_sig = (
         (~is_new)
         & (~is_removed)
@@ -1023,6 +1024,7 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
     # Add context (action is derived from residual sign: new > 0 => BUY, removed < 0 => SELL)
     significant['etf'] = etf_ticker
     significant['action'] = np.where(significant['residual_shares'] > 0, 'BUY', 'SELL')
+    significant['is_active_fund'] = bool(is_active)
     
     if is_active:
         logger.info(
@@ -1031,6 +1033,125 @@ def calculate_diff(today: pd.DataFrame, yesterday: pd.DataFrame, etf_ticker: str
         )
     
     return significant.to_dict('records')
+
+
+def _save_detected_changes_safely(
+    pc: PostgresClient, etf_ticker: str, date: datetime, changes: List[Dict]
+) -> Optional[int]:
+    """save_detected_changes that never raises: the holdings snapshot saved after it
+    must not be lost because the detected-changes write failed (e.g. the table is
+    missing before its migration ran). Returns None on failure."""
+    try:
+        return save_detected_changes(pc, etf_ticker, date, changes)
+    except Exception:
+        return None
+
+
+def save_detected_changes(
+    pc: PostgresClient,
+    etf_ticker: str,
+    date: datetime,
+    changes: List[Dict],
+) -> int:
+    """Replace an ETF-day's rows in Research DB ``etf_detected_changes``.
+
+    Deletes existing rows for ``(date, etf_ticker)`` first so a re-run with
+    fewer changes does not leave stale rows behind, then batch-upserts the
+    current changes inside the same transaction.
+
+    Returns:
+        Number of rows written.
+    """
+    date_str = date.strftime('%Y-%m-%d') if hasattr(date, 'strftime') else str(date)[:10]
+    etf_upper = etf_ticker.upper().strip()
+    is_active_default = etf_upper in ACTIVE_ETFS
+
+    deduped: Dict[Tuple[str, str, str], Tuple] = {}
+    for row in changes or []:
+        holding_ticker = str(row.get('ticker') or row.get('holding_ticker') or '').strip()
+        if not holding_ticker or not is_stock_ticker(holding_ticker):
+            continue
+
+        shares_before = float(row.get('shares_prev', row.get('shares_before', 0.0)) or 0.0)
+        shares_after = float(row.get('shares_now', row.get('shares_after', 0.0)) or 0.0)
+        share_change = float(row.get('share_diff', row.get('share_change', shares_after - shares_before)) or 0.0)
+        percent_change = float(row.get('percent_change', 0.0) or 0.0)
+        residual_shares = float(row.get('residual_shares', share_change) or 0.0)
+        residual_pct = float(row.get('residual_pct', percent_change) or 0.0)
+        flow_pct = float(row.get('flow_pct', 0.0) or 0.0)
+
+        kind = row.get('kind')
+        if kind not in ('new', 'removed', 'residual'):
+            if shares_before == 0 and shares_after > 0:
+                kind = 'new'
+            elif shares_before > 0 and shares_after == 0:
+                kind = 'removed'
+            else:
+                kind = 'residual'
+
+        action = str(row.get('action') or ('BUY' if residual_shares > 0 else 'SELL')).upper()
+        is_active_fund = bool(row.get('is_active_fund', is_active_default))
+
+        key = (date_str, etf_upper, holding_ticker)
+        deduped[key] = (
+            date_str,
+            etf_upper,
+            holding_ticker,
+            kind,
+            action,
+            shares_before,
+            shares_after,
+            share_change,
+            percent_change,
+            residual_shares,
+            residual_pct,
+            flow_pct,
+            is_active_fund,
+        )
+
+    records = list(deduped.values())
+
+    try:
+        from psycopg2.extras import execute_values
+
+        with pc.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM etf_detected_changes WHERE date = %s AND etf_ticker = %s",
+                (date_str, etf_upper),
+            )
+            if records:
+                execute_values(
+                    cursor,
+                    """
+                    INSERT INTO etf_detected_changes (
+                        date, etf_ticker, holding_ticker, kind, action,
+                        shares_before, shares_after, share_change, percent_change,
+                        residual_shares, residual_pct, flow_pct, is_active_fund
+                    )
+                    VALUES %s
+                    ON CONFLICT (date, etf_ticker, holding_ticker) DO UPDATE SET
+                        kind = EXCLUDED.kind,
+                        action = EXCLUDED.action,
+                        shares_before = EXCLUDED.shares_before,
+                        shares_after = EXCLUDED.shares_after,
+                        share_change = EXCLUDED.share_change,
+                        percent_change = EXCLUDED.percent_change,
+                        residual_shares = EXCLUDED.residual_shares,
+                        residual_pct = EXCLUDED.residual_pct,
+                        flow_pct = EXCLUDED.flow_pct,
+                        is_active_fund = EXCLUDED.is_active_fund
+                    """,
+                    records,
+                    page_size=500,
+                )
+            conn.commit()
+
+        logger.info(f"💾 Saved {len(records)} detected changes for {etf_upper} on {date_str}")
+        return len(records)
+    except Exception as e:
+        logger.error(f"❌ Failed to save detected changes for {etf_upper} on {date_str}: {type(e).__name__}: {e}")
+        raise
 
 
 def save_holdings_snapshot(pc: PostgresClient, etf_ticker: str, holdings: pd.DataFrame, date: datetime):
@@ -1404,6 +1525,8 @@ def etf_watchtower_job():
         return
     
     total_changes = 0
+    total_detected_rows = 0
+    detected_write_failures: List[str] = []
     successful_etfs = []
     failed_etfs = []
     metadata_frames: List[pd.DataFrame] = []
@@ -1453,6 +1576,11 @@ def etf_watchtower_job():
                             # More than 90% of holdings changed = likely bad comparison data
                             logger.warning(f"⚠️ {etf_ticker}: Skipping article - {num_changes}/{num_holdings} holdings changed ({change_ratio:.1%}), likely incomplete historical data")
                         else:
+                            written = _save_detected_changes_safely(pc, etf_ticker, today, changes)
+                            if written is None:
+                                detected_write_failures.append(etf_ticker)
+                            else:
+                                total_detected_rows += written
                             log_significant_changes(
                                 repo,
                                 changes,
@@ -1461,6 +1589,8 @@ def etf_watchtower_job():
                                 snapshot_date=today,
                             )
                             total_changes += num_changes
+                    elif _save_detected_changes_safely(pc, etf_ticker, today, []) is None:
+                        detected_write_failures.append(etf_ticker)
                 else:
                     logger.info(f"ℹ️ {etf_ticker}: First snapshot - saving holdings but skipping article generation (no historical data to compare)")
                 
@@ -1491,16 +1621,29 @@ def etf_watchtower_job():
         
         # Build summary message
         if failed_etfs:
-            message = f"ETF Watchtower completed with errors: {len(successful_etfs)} succeeded, {len(failed_etfs)} failed ({', '.join(failed_etfs)}). {total_changes} changes detected."
+            message = (
+                f"ETF Watchtower completed with errors: {len(successful_etfs)} succeeded, "
+                f"{len(failed_etfs)} failed ({', '.join(failed_etfs)}). "
+                f"{total_changes} changes detected, {total_detected_rows} detected rows written."
+            )
             logger.warning(f"\n⚠️ {message}")
         else:
-            message = f"ETF Watchtower completed: {len(successful_etfs)} ETFs processed, {total_changes} changes detected"
+            message = (
+                f"ETF Watchtower completed: {len(successful_etfs)} ETFs processed, "
+                f"{total_changes} changes detected, {total_detected_rows} detected rows written"
+            )
             logger.info(f"\n✅ {message}")
-        
+        if detected_write_failures:
+            message += (
+                f" | detected-changes write FAILED for {len(detected_write_failures)} ETF(s) "
+                f"({', '.join(detected_write_failures)}); snapshots were still saved"
+            )
+            logger.error(message)
+
         try:
             from scheduler.scheduler_core import log_job_execution
             # Mark as failed if any ETFs failed
-            success = len(failed_etfs) == 0
+            success = len(failed_etfs) == 0 and not detected_write_failures
             log_job_execution(job_id, success=success, message=message, duration_ms=duration_ms)
             if success:
                 mark_job_completed(job_id, target_date, None, [], duration_ms=duration_ms, message=message)

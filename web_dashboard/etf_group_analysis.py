@@ -72,10 +72,9 @@ class ETFGroupAnalysisService:
         self.repo = repo
     
     def get_changes_for_date(self, etf_ticker: str, date: datetime) -> List[Dict]:
-        """Query Research DB ``etf_holdings_changes`` for a specific ETF/date.
+        """Query Research DB ``etf_detected_changes`` for a specific ETF/date.
 
-        Holdings snapshots are written to Research Postgres by ETF Watchtower.
-        Supabase ``etf_holdings_log`` may lag after migration — do not read changes from there.
+        Detected changes are written to Research Postgres by ETF Watchtower.
         """
         date_str = date.strftime("%Y-%m-%d")
         try:
@@ -85,14 +84,19 @@ class ETFGroupAnalysisService:
                     date,
                     etf_ticker,
                     holding_ticker,
-                    share_change,
-                    percent_change,
+                    kind,
                     action,
                     shares_before,
-                    shares_after
-                FROM etf_holdings_changes
+                    shares_after,
+                    share_change,
+                    percent_change,
+                    residual_shares,
+                    residual_pct,
+                    flow_pct,
+                    is_active_fund
+                FROM etf_detected_changes
                 WHERE etf_ticker = %s AND date = %s
-                ORDER BY ABS(share_change) DESC
+                ORDER BY ABS(COALESCE(residual_shares, share_change)) DESC
                 """,
                 (etf_ticker.upper(), date_str),
             )
@@ -113,18 +117,40 @@ class ETFGroupAnalysisService:
         if not changes:
             return "No changes found."
         
-        # Sort by absolute share_change (descending) and truncate
-        sorted_changes = sorted(changes, key=lambda x: abs(x.get('share_change', 0)), reverse=True)
+        # Sort by absolute residual_shares (falling back to share_change) descending and truncate
+        sorted_changes = sorted(
+            changes,
+            key=lambda x: abs(
+                float(x.get('residual_shares') if x.get('residual_shares') is not None else x.get('share_change', 0))
+            ),
+            reverse=True,
+        )
         truncated = sorted_changes[:self.MAX_CHANGES_PER_PROMPT]
-        
-        lines = ["| Ticker | Action | Shares Changed | % Change |"]
-        lines.append("|--------|--------|----------------|----------|")
+
+        first = changes[0]
+        flow_pct = float(first.get('flow_pct') or 0.0)
+        is_active_fund = first.get('is_active_fund')
+
+        lines = [
+            f"Fund flow today: {flow_pct:+.2f}% (all holdings scaled by this; rows show changes beyond it)"
+        ]
+        if is_active_fund is False:
+            lines.append("Index fund: rows show index additions and removals.")
+        lines.append("")
+        lines.append("| Ticker | Kind | Action | Shares Changed | % Change | Residual % |")
+        lines.append("|--------|------|--------|----------------|----------|------------|")
         for c in truncated:
             ticker = c.get('holding_ticker', 'N/A')
+            kind = c.get('kind', 'residual')
             action = c.get('action', 'N/A')
-            share_change = c.get('share_change', 0)
-            percent_change = c.get('percent_change', 0)
-            lines.append(f"| {ticker} | {action} | {share_change:,} | {percent_change:.1f}% |")
+            share_change = float(c.get('share_change') or 0)
+            percent_change = float(c.get('percent_change') or 0)
+            residual_pct = float(
+                c.get('residual_pct') if c.get('residual_pct') is not None else percent_change
+            )
+            lines.append(
+                f"| {ticker} | {kind} | {action} | {share_change:,.0f} | {percent_change:.1f}% | {residual_pct:+.1f}% |"
+            )
         
         if len(changes) > len(truncated):
             lines.append(f"\n*({len(changes) - len(truncated)} smaller changes omitted)*")

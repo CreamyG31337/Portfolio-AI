@@ -1,3 +1,4 @@
+-- Raw diffs for research only (e.g. precursor_study.py); the AI uses etf_detected_changes.
 CREATE OR REPLACE VIEW etf_holdings_changes AS  WITH daily_holdings AS (
          SELECT etf_holdings_log.date,
             etf_holdings_log.etf_ticker,

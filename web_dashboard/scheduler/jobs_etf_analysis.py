@@ -319,14 +319,13 @@ def queue_recent_missing_etf_analysis(
         cutoff_str = (today - timedelta(days=lookback_days - 1)).strftime("%Y-%m-%d")
         today_str = today.strftime("%Y-%m-%d")
 
-        # One query instead of (1 per day + 1 per ETF/day) round trips.
-        # etf_holdings_changes is a window-function view over the whole log,
-        # so each extra query re-scanned the full history.
+        # One query over materialized etf_detected_changes instead of scanning
+        # the raw window-function view per day.
         rows = pc.execute_query(
             """
             SELECT DISTINCT UPPER(c.etf_ticker) AS etf_ticker,
                    TO_CHAR(c.date::date, 'YYYY-MM-DD') AS day_str
-            FROM etf_holdings_changes c
+            FROM etf_detected_changes c
             WHERE c.date >= %s::date AND c.date <= %s::date
               AND c.etf_ticker IS NOT NULL
               AND NOT EXISTS (

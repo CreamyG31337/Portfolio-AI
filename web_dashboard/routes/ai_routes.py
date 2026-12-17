@@ -310,7 +310,7 @@ def _get_etf_context_for_portfolio(
                 """
                 SELECT date, etf_ticker, holding_ticker, share_change, percent_change,
                        action, shares_before, shares_after
-                FROM etf_holdings_changes
+                FROM etf_detected_changes
                 WHERE holding_ticker = ANY(%s)
                   AND date >= %s AND date <= %s
                 ORDER BY ABS(share_change) DESC

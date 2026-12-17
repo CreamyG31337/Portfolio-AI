@@ -87,7 +87,7 @@ def purge_stale_etf_group_queue(keep_lookback_days: int) -> int:
 
 _MISSING_PAIRS_SQL = """
     SELECT DISTINCT UPPER(c.etf_ticker) AS etf, c.date::text AS d
-    FROM etf_holdings_changes c
+    FROM etf_detected_changes c
     WHERE c.date >= CURRENT_DATE - %s::int
       AND NOT EXISTS (
         SELECT 1
@@ -155,7 +155,7 @@ def print_gap_table(postgres: PostgresClient, lookback_days: int = 14) -> None:
     for i in range(lookback_days):
         d = (today - timedelta(days=i)).isoformat()
         ch = postgres.execute_query(
-            "SELECT COUNT(DISTINCT etf_ticker) AS n FROM etf_holdings_changes WHERE date = %s",
+            "SELECT COUNT(DISTINCT etf_ticker) AS n FROM etf_detected_changes WHERE date = %s",
             (d,),
         )[0]["n"]
         ar = postgres.execute_query(
