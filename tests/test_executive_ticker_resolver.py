@@ -250,7 +250,9 @@ def test_process_executive_transactions_dry_run(monkeypatch: pytest.MonkeyPatch)
         txn["sourceUrl"] = "https://oge.example/278t.pdf"
 
     mock_client = MagicMock()
-    mock_client.supabase.table.return_value.select.return_value.execute.return_value.data = []
+    (
+        mock_client.supabase.table.return_value.select.return_value.order.return_value.range.return_value.execute.return_value.data
+    ) = []
 
     stats = process_executive_transactions(
         mock_client,
@@ -542,6 +544,12 @@ def test_process_executive_transactions_batches_upserts(
         def select(self, *_args: object, **_kwargs: object) -> "_Table":
             return self
 
+        def order(self, *_args: object, **_kwargs: object) -> "_Table":
+            return self
+
+        def range(self, *_args: object, **_kwargs: object) -> "_Table":
+            return self
+
         def upsert(self, rows: list, on_conflict: str = "") -> "_Table":
             upsert_calls.append((self.name, list(rows)))
             return self
@@ -684,7 +692,9 @@ def test_disclosure_date_is_filing_posted_date_not_trade_date() -> None:
     assert build_filing_date_map(payload) == {"u-278t": "2025-08-12", "u-time": "2026-04-25"}
 
     client = MagicMock()
-    client.supabase.table.return_value.select.return_value.execute.return_value.data = []
+    (
+        client.supabase.table.return_value.select.return_value.order.return_value.range.return_value.execute.return_value.data
+    ) = []
     captured: dict = {}
 
     def fake_batches(_client, *, table, rows, on_conflict):
@@ -707,3 +717,250 @@ def test_disclosure_date_is_filing_posted_date_not_trade_date() -> None:
     (row,) = captured["congress_trades"]
     assert row["transaction_date"] == "2025-03-18"
     assert row["disclosure_date"] == "2025-08-12"
+
+
+def test_is_bond_or_muni_does_not_skip_communications_or_due_bills_or_etfs() -> None:
+    for equity in (
+        "VERIZON COMMUNICATIONS INC",
+        "VERIZON COMMUNICATIONS I",
+        "AVALONBAY COMMUNITIES INC",
+        "COMMUNITY FINL SYS INC",
+        "CHARTER COMMUNICATIONS INC NEW CL A",
+        "SBA COMMUNICATIONS CORP",
+        "AGILENT TECHNOLOGIES INC COM WITH DUE BILLS",
+        "RESIDEO TECHNOLOGIES INC TRADES WITH DUE BILLS",
+    ):
+        assert not is_bond_or_muni(equity), f"falsely skipped {equity!r}"
+        assert classify_oge_asset_type(equity) == "Stock"
+
+    for etf in (
+        "ISHARES U.S. TREASURY BOND ETF",
+        "STATE STREET SPDR BLOOMBERG INTERNATIONAL TREASURY BOND ETF",
+        "STATE STREET COMMUNICATION SERVICES SELECT SECTOR SPDR ETF",
+    ):
+        assert not is_bond_or_muni(etf), f"falsely skipped ETF {etf!r}"
+        assert classify_oge_asset_type(etf) == "ETF"
+
+    # Real munis and treasuries remain skipped.
+    assert is_bond_or_muni("NEW YORK MUNI AUTH 5% DUE 010130")
+    assert is_bond_or_muni("UNITED STATES TREASURY NOTE 4.25% DUE 051535")
+
+
+def test_canonicalize_oge_strips_cl_share_classes_and_broker_boilerplate() -> None:
+    assert canonicalize_oge_company_name("COMCAST CORP CL A") == "COMCAST"
+    assert canonicalize_oge_company_name("COMCAST CORP CLASS A") == "COMCAST"
+    assert canonicalize_oge_company_name("ALPHABET INC CL-A") == "ALPHABET"
+    assert canonicalize_oge_company_name("FACEBOOK INC-A") == "FACEBOOK"
+    assert canonicalize_oge_company_name("TRADE DESK INC (THE) CLA") == "TRADE DESK"
+    assert canonicalize_oge_company_name("META PLATFORMS INC CL A UNSOLICITED") == "META PLATFORMS"
+    assert (
+        canonicalize_oge_company_name(
+            "ALPHABET INC CAP STK CL C WITH DUE BILLS SOLICITED ORDER DISCRETION EXERCISED"
+        )
+        == "ALPHABET"
+    )
+    assert (
+        canonicalize_oge_company_name(
+            "APPLE INC J.P. MORGAN SECURITIES LLC IS AN AFFILIATE OF THE ISSUER"
+        )
+        == "APPLE"
+    )
+    assert (
+        canonicalize_oge_company_name(
+            "NVIDIA CORP AVERAGE UNIT PRICE TRANSACTION YOUR BROKER ACTED AS AGENT"
+        )
+        == "NVIDIA"
+    )
+    assert (
+        canonicalize_oge_company_name(
+            "PURCHASED 1709.00 SHARES OF The Cigna Group"
+        )
+        == "CIGNA"
+    )
+    assert canonicalize_oge_company_name("INSMED INC PAR $.01") == "INSMED"
+    assert canonicalize_oge_company_name("CROWN CASTLE INC REIT") == "CROWN CASTLE"
+    assert (
+        canonicalize_oge_company_name(
+            "ACCENTURE PLC IRELAND SHA CL A ISIN#IE00B4BNMY34 SOLICITED ORDER DISCRETION EXERCISED"
+        )
+        == "ACCENTURE IRELAND"
+    )
+    # Do not strip DEL from company names like Del Monte.
+    assert "DEL MONTE" in canonicalize_oge_company_name("FRESH DEL MONTE PRODUC F")
+
+
+def test_load_og_asset_ticker_cache_aliases_legacy_keys_and_prefers_exact() -> None:
+    from executive_ticker_resolver import load_og_asset_ticker_cache
+
+    rows = [
+        {"canonical_description": "COMCAST A", "ticker": "CMCSA", "source": "llm"},
+        {"canonical_description": "APPLE UNSOLICITED", "ticker": "AAPL", "source": "llm"},
+        {"canonical_description": "ALPHABET", "ticker": "GOOGL", "source": "securities"},
+        {"canonical_description": "ALPHABET C", "ticker": "GOOG", "source": "llm"},
+        {"canonical_description": "FULLER H B", "ticker": "FUL", "source": "llm"},
+    ]
+    cache = load_og_asset_ticker_cache(rows)
+    assert cache["COMCAST"]["ticker"] == "CMCSA"
+    assert cache["COMCAST A"]["ticker"] == "CMCSA"
+    assert cache["APPLE"]["ticker"] == "AAPL"
+    # Exact key wins over alias from ALPHABET C.
+    assert cache["ALPHABET"]["ticker"] == "GOOGL"
+    # Initials like "FULLER H B" must NOT alias to "FULLER H".
+    assert "FULLER H" not in cache
+    assert cache["FULLER H B"]["ticker"] == "FUL"
+
+
+def test_load_og_asset_cache_paginates_past_1000_rows() -> None:
+    from scheduler.jobs_executive import OG_CACHE_PAGE_SIZE, load_og_asset_cache
+
+    total = OG_CACHE_PAGE_SIZE + 250
+    all_rows = [
+        {
+            "canonical_description": f"COMPANY {i:04d}",
+            "ticker": "AAPL",
+            "source": "llm",
+            "confidence": 0.9,
+            "asset_type": "Stock",
+        }
+        for i in range(total)
+    ]
+    requested_ranges: list[tuple[int, int]] = []
+
+    class _Table:
+        def __init__(self) -> None:
+            self._start = 0
+            self._end = 0
+
+        def select(self, *_args: object, **_kwargs: object) -> "_Table":
+            return self
+
+        def order(self, *_args: object, **_kwargs: object) -> "_Table":
+            return self
+
+        def range(self, start: int, end: int) -> "_Table":
+            self._start = start
+            self._end = end
+            requested_ranges.append((start, end))
+            return self
+
+        def execute(self) -> MagicMock:
+            res = MagicMock()
+            res.data = all_rows[self._start : self._end + 1]
+            return res
+
+    client = MagicMock()
+    client.supabase.table.return_value = _Table()
+
+    cache = load_og_asset_cache(client)
+    assert len(requested_ranges) == 2
+    assert requested_ranges[0] == (0, OG_CACHE_PAGE_SIZE - 1)
+    assert requested_ranges[1] == (OG_CACHE_PAGE_SIZE, 2 * OG_CACHE_PAGE_SIZE - 1)
+    assert f"COMPANY {total - 1:04d}" in cache
+
+
+def test_resolve_executive_asset_skips_yfinance_for_preferred_and_corp_bond(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("executive_ticker_resolver.resolve_from_securities", lambda _: None)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "executive_ticker_resolver.resolve_from_yfinance",
+        lambda name: calls.append(name) or None,
+    )
+
+    for desc in (
+        "SCHWAB CHARLES CORP PERP SUB 4.0000%",
+        "GENL MOTORS FINL 6 100 010734 DT0120723",
+    ):
+        res = resolve_executive_asset(desc, use_yfinance=True)
+        assert res.ticker is None
+    assert calls == []
+
+
+def test_process_executive_transactions_dedupes_yfinance_misses_and_caps_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("executive_ticker_resolver.resolve_from_securities", lambda _: None)
+    yf_calls: list[str] = []
+
+    def fake_yf(name: str):
+        yf_calls.append(name)
+        if name == "ALPHA":
+            return ("ALPH", "Stock", 0.75)
+        return None
+
+    monkeypatch.setattr("executive_ticker_resolver.resolve_from_yfinance", fake_yf)
+
+    client = MagicMock()
+    (
+        client.supabase.table.return_value.select.return_value.order.return_value.range.return_value.execute.return_value.data
+    ) = []
+
+    base = {"ticker": None, "type": "Purchase", "date": "2026-09-01", "amount": "$1,001 - $15,000", "sourceUrl": "u1"}
+    txns = [
+        dict(base, description="UNKNOWN ONE CORP"),
+        dict(base, description="UNKNOWN ONE CORP"),  # duplicate miss -> must NOT re-call yf
+        dict(base, description="UNKNOWN ONE CORP CL A"),  # normalizes to same miss -> must NOT re-call yf
+        dict(base, description="ALPHA CORP"),  # 2nd yf call -> hits & caches
+        dict(base, description="ALPHA CORP", date="2026-09-02"),  # cache hit -> no yf call
+        dict(base, description="BETA CORP"),  # exceeds max_yfinance_lookups=2 -> skipped
+    ]
+
+    stats = process_executive_transactions(
+        client,
+        txns,
+        politician_id=1,
+        party="R",
+        state="US",
+        filing_dates={"u1": "2026-10-01"},
+        use_yfinance=True,
+        max_yfinance_lookups=2,
+        dry_run=True,
+    )
+
+    assert yf_calls == ["UNKNOWN ONE", "ALPHA"]
+    assert stats["yfinance_lookups"] == 2
+    assert stats["inserted"] == 2
+    assert stats["unresolved"] == 4
+    assert stats["cache_upserts"] == 1
+
+
+def test_fetch_executive_trades_job_enables_bounded_yfinance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scheduler import jobs_executive
+
+    captured_kwargs: dict = {}
+
+    def fake_process(*_args: object, **kwargs: object) -> dict:
+        captured_kwargs.update(kwargs)
+        return {
+            "inserted": 0,
+            "skipped_bond": 0,
+            "unresolved": 0,
+            "duplicates": 0,
+            "errors": 0,
+            "total": 0,
+        }
+
+    monkeypatch.setattr(jobs_executive, "process_executive_transactions", fake_process)
+    monkeypatch.setattr(
+        jobs_executive,
+        "fetch_open_cabinet_payload",
+        lambda url=None: {"transactions": [], "sourceFilings": []},
+    )
+    table = MagicMock()
+    table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+        {"id": 1, "party": "Republican", "state": "US"}
+    ]
+    monkeypatch.setattr(
+        "supabase_client.SupabaseClient",
+        lambda use_service_role=False: MagicMock(supabase=MagicMock(table=lambda _: table)),
+    )
+    monkeypatch.setattr("utils.job_tracking.mark_job_started", lambda *a, **k: None)
+    monkeypatch.setattr("utils.job_tracking.mark_job_completed", lambda *a, **k: None)
+    monkeypatch.setattr(jobs_executive, "log_job_execution", lambda *a, **k: None)
+
+    jobs_executive.fetch_executive_trades_job()
+    assert captured_kwargs["use_yfinance"] is True
+    assert captured_kwargs["max_yfinance_lookups"] == jobs_executive.DEFAULT_WEEKLY_YFINANCE_LIMIT

@@ -92,17 +92,38 @@ def get_executive_politician_id(supabase_client: Any, bioguide_id: str = TRUMP_B
     return None
 
 
+OG_CACHE_PAGE_SIZE = 1000
+OG_CACHE_MAX_OFFSET = 100_000
+DEFAULT_WEEKLY_YFINANCE_LIMIT = 200
+
+
 def load_og_asset_cache(supabase_client: Any) -> Dict[str, dict]:
-    """Load og_asset_ticker_map into memory."""
+    """Load all rows of og_asset_ticker_map into memory (paginated past 1,000-row cap)."""
     from executive_ticker_resolver import load_og_asset_ticker_cache
 
     try:
-        result = (
-            supabase_client.supabase.table("og_asset_ticker_map")
-            .select("canonical_description, ticker, source, confidence, asset_type")
-            .execute()
-        )
-        return load_og_asset_ticker_cache(result.data or [])
+        all_rows: List[dict] = []
+        offset = 0
+        while True:
+            result = (
+                supabase_client.supabase.table("og_asset_ticker_map")
+                .select("canonical_description, ticker, source, confidence, asset_type")
+                .order("canonical_description")
+                .range(offset, offset + OG_CACHE_PAGE_SIZE - 1)
+                .execute()
+            )
+            rows = result.data or []
+            if not rows:
+                break
+            all_rows.extend(rows)
+            if len(rows) < OG_CACHE_PAGE_SIZE:
+                break
+            offset += OG_CACHE_PAGE_SIZE
+            if offset > OG_CACHE_MAX_OFFSET:
+                logger.warning("og_asset_ticker_map scan safety limit reached at %d rows", len(all_rows))
+                break
+        logger.info("Loaded %d og_asset_ticker_map cache rows", len(all_rows))
+        return load_og_asset_ticker_cache(all_rows)
     except Exception as exc:
         logger.warning("Could not load og_asset_ticker_map: %s", exc)
         return {}
@@ -193,6 +214,7 @@ def process_executive_transactions(
     state: Optional[str],
     filing_dates: Dict[str, str],
     use_yfinance: bool = False,
+    max_yfinance_lookups: Optional[int] = None,
     dry_run: bool = False,
 ) -> Dict[str, int]:
     """Resolve tickers and insert executive trades (batched upserts).
@@ -202,7 +224,11 @@ def process_executive_transactions(
     date is unknown is skipped rather than given its trade date, which would
     make it look public on the day it was traded.
     """
-    from executive_ticker_resolver import classify_oge_asset_type, resolve_executive_asset
+    from executive_ticker_resolver import (
+        canonicalize_oge_company_name,
+        classify_oge_asset_type,
+        resolve_executive_asset,
+    )
     from web_dashboard.utils.congress_trade_normalize import normalize_amount, normalize_ticker
 
     cache = load_og_asset_cache(supabase_client)
@@ -215,10 +241,12 @@ def process_executive_transactions(
         "duplicates": 0,
         "errors": 0,
         "cache_upserts": 0,
+        "yfinance_lookups": 0,
     }
 
     trade_by_key: Dict[tuple[Any, ...], dict[str, Any]] = {}
     cache_updates: Dict[str, dict[str, Any]] = {}
+    yfinance_attempted: set[str] = set()
     resolved = 0
 
     for txn in transactions:
@@ -227,12 +255,32 @@ def process_executive_transactions(
             stats["unresolved"] += 1
             continue
 
+        canonical_key = canonicalize_oge_company_name(description)
+        allow_yfinance = (
+            use_yfinance
+            and bool(canonical_key)
+            and canonical_key not in yfinance_attempted
+            and (
+                max_yfinance_lookups is None
+                or stats["yfinance_lookups"] < max_yfinance_lookups
+            )
+        )
+
         resolution = resolve_executive_asset(
             description,
             open_cabinet_ticker=txn.get("ticker"),
             cache=cache,
-            use_yfinance=use_yfinance,
+            use_yfinance=allow_yfinance,
         )
+
+        if (
+            allow_yfinance
+            and resolution.source in ("yfinance", "unresolved")
+            and resolution.asset_type not in ("Corporate Bond", "Preferred")
+            and resolution.canonical_description
+        ):
+            yfinance_attempted.add(resolution.canonical_description)
+            stats["yfinance_lookups"] += 1
 
         if resolution.source == "skipped_bond":
             stats["skipped_bond"] += 1
@@ -388,7 +436,8 @@ def fetch_executive_trades_job() -> None:
             party=party,
             state=state,
             filing_dates=build_filing_date_map(payload),
-            use_yfinance=False,
+            use_yfinance=True,
+            max_yfinance_lookups=DEFAULT_WEEKLY_YFINANCE_LIMIT,
         )
 
         duration_ms = int((time.time() - start_time) * 1000)

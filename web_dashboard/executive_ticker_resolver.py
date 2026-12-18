@@ -49,6 +49,7 @@ _OGE_EXTRA_SUFFIX_TOKENS = {
     "NEW",
     "OLD",
     "CL",
+    "CLASS",
 }
 
 _OGE_ASSET_TYPES = (
@@ -96,7 +97,6 @@ _CORPORATE_BOND_MARKERS = (
 )
 
 _MUNI_MARKERS = (
-    "MUNI",
     "MUNICIPAL",
     "DIST TE",
     "DISTRICT",
@@ -108,6 +108,9 @@ _MUNI_MARKERS = (
     "CTF OBLIG",
     " OID ",
 )
+
+# Word-boundary match so "MUNI" does not drop COMMUNICATIONS / COMMUNITY / COMMUNITIES.
+_MUNI_WORD_RE = re.compile(r"\bMUNI")
 
 _TREASURY_MARKERS = (
     "TREASURY",
@@ -135,7 +138,38 @@ _BOND_MARKERS = _MUNI_MARKERS + _TREASURY_MARKERS + (
 )
 
 _TICKER_SUFFIX_RE = re.compile(r" - ([A-Z]{1,5})$")
-_CLASS_SHARE_RE = re.compile(r"\bCLASS\s+[A-Z]\b", re.IGNORECASE)
+_CLASS_SHARE_RE = re.compile(
+    r"(?:\b(?:CLASS|CL)[\s\-]+[A-Z]\b|-[ABCK](?=\s|$))",
+    re.IGNORECASE,
+)
+_TRAILING_COMPACT_CLASS_RE = re.compile(r"\bCL[ABC]\s*$", re.IGNORECASE)
+_DUE_BILLS_RE = re.compile(r"\b(?:TRADES\s+)?WITH\s+DUE\s+BILLS\b", re.IGNORECASE)
+_OGE_BOILERPLATE_PATTERNS = (
+    re.compile(r"^\s*(?:PURCHASED|SOLD)\s+[\d,.]+\s+SHARES\s+OF\s+", re.IGNORECASE),
+    re.compile(r"\s+ISIN#\S*", re.IGNORECASE),
+    re.compile(r"\s+J\.?P\.?\s*MORGAN\s+SECURITIES\b.*$", re.IGNORECASE),
+    re.compile(r"\s+(?:DISCRETIONARY|SOLICITED|UNSOLICITED)\s+ORDER\b.*$", re.IGNORECASE),
+    _DUE_BILLS_RE,
+    re.compile(
+        r"\s+(?:AVERAGE\s+UNIT\s+PRICE\s+TRANSACTION|ALLOCATED\s+ORDER|"
+        r"YOUR\s+BROKER\s+ACTED\s+AS\s+AGENT|MAKES\s+A\s+MARKET)\b.*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\s+(?:UNSOLICITED|SOLICITED|DISCRETION\s+EXERCISED)\b.*$", re.IGNORECASE),
+    re.compile(r"\s+(?:MERGER\s+ELECTION|CASH\s+IN\s+LIEU)\b.*$", re.IGNORECASE),
+    re.compile(r"\s*-\s*FRAC\.\d+\b.*$", re.IGNORECASE),
+    re.compile(r"\s+PAR\s*\$?[\d.]+\b", re.IGNORECASE),
+    re.compile(r"\s+(?:USD|EUR|GBP|CAD)\s*0?\.\d+\b", re.IGNORECASE),
+    re.compile(r"(?<!\w)\$0?\.\d+\b"),
+    re.compile(
+        r"\b(?:CAP\s+STK|COM\s+STK|COMMON\s+STOCK|"
+        r"COMMON\s+SHARES(?:\s+OF\s+BENEFICIAL\s+INTEREST)?|"
+        r"COMMON\s+SHS|COMMON\s+PAIRED\s+STOCK|COMMON|"
+        r"ORDINARY\s+SHARES?|ORD\s+SHS?|SHS|SHA|REIT|SBI|NPV|"
+        r"PUBLIC\s+LIMITED\s+COMPANY)\b",
+        re.IGNORECASE,
+    ),
+)
 
 _yfinance_last_call: float = 0.0
 _YFINANCE_MIN_INTERVAL_SECONDS = 0.25
@@ -155,13 +189,16 @@ class ExecutiveTickerResolution:
 
 
 def canonicalize_oge_description(description: str) -> str:
-    """Normalize an OGE asset description for display/audit (class shares stripped)."""
+    """Normalize an OGE asset description for display/audit (class shares & noise stripped)."""
     text = (description or "").strip().upper()
     if not text:
         return ""
     text = _TICKER_SUFFIX_RE.sub("", text).strip()
+    for pattern in _OGE_BOILERPLATE_PATTERNS:
+        text = pattern.sub(" ", text)
     text = text.replace("&", " AND ")
-    text = _CLASS_SHARE_RE.sub("", text)
+    text = _CLASS_SHARE_RE.sub(" ", text)
+    text = _TRAILING_COMPACT_CLASS_RE.sub(" ", text.strip())
     text = re.sub(r"[^A-Z0-9\s]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -187,9 +224,11 @@ def classify_oge_asset_type(description: str) -> str:
     if not text:
         return "Other"
 
+    if " ETF" in text:
+        return "ETF"
     if any(marker in text for marker in _TREASURY_MARKERS):
         return "Treasury"
-    if any(marker in text for marker in _MUNI_MARKERS):
+    if _MUNI_WORD_RE.search(text) or any(marker in text for marker in _MUNI_MARKERS):
         return "Municipal Bond"
     if any(marker in text for marker in _ETF_MARKERS):
         return "ETF"
@@ -230,7 +269,11 @@ def is_bond_or_muni(description: str) -> bool:
     text = (description or "").upper()
     if not text:
         return False
-    return any(marker in text for marker in ("DUE ", "YIELD TO MATURITY", " BE/R/"))
+    # Exclude equity "WITH DUE BILLS" boilerplate from the bond "DUE " check.
+    text_no_due_bills = _DUE_BILLS_RE.sub(" ", text)
+    return any(
+        marker in text_no_due_bills for marker in ("DUE ", "YIELD TO MATURITY", " BE/R/")
+    )
 
 
 def parse_ticker_suffix(description: str) -> Optional[str]:
@@ -575,13 +618,33 @@ def resolve_from_llm(
 def load_og_asset_ticker_cache(
     cache_rows: Optional[Iterable[dict]] = None,
 ) -> Dict[str, dict]:
-    """Build canonical_description -> cache row map."""
+    """Build canonical_description -> cache row map.
+
+    Preserves exact DB keys first, then indexes each entry under its current
+    :func:`canonicalize_oge_company_name` alias when absent so tightening
+    normalization does not drop previously cached rows (e.g. ``COMCAST A``).
+    """
+    valid_rows: List[tuple[str, dict]] = []
     mapping: Dict[str, dict] = {}
     for row in cache_rows or []:
         key = str(row.get("canonical_description") or "").strip()
         ticker = _validate_resolved_ticker(row.get("ticker"))
         if key and ticker:
             mapping[key] = row
+            valid_rows.append((key, row))
+    for key, row in valid_rows:
+        alias = canonicalize_oge_company_name(key)
+        if alias and alias not in mapping:
+            mapping[alias] = row
+        # Legacy cache rows created before CL <letter> stripping kept a dangling
+        # single class letter (e.g. "COMCAST A"). Alias to the base name when
+        # absent and the preceding token is a full word (avoids "FULLER H B",
+        # "FIRST BANCORP N C").
+        parts = alias.split()
+        if len(parts) >= 2 and parts[-1] in ("A", "B", "C", "K") and len(parts[-2]) >= 3:
+            base = " ".join(parts[:-1])
+            if base not in mapping:
+                mapping[base] = row
     return mapping
 
 
@@ -661,7 +724,7 @@ def resolve_executive_asset(
             confidence=0.9,
         )
 
-    if use_yfinance:
+    if use_yfinance and product_type not in ("Corporate Bond", "Preferred"):
         yf_result = resolve_from_yfinance(company_name)
         if yf_result:
             ticker, quote_type, confidence = yf_result
