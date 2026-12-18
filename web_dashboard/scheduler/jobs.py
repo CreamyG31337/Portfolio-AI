@@ -554,7 +554,9 @@ AVAILABLE_JOBS: Dict[str, Dict[str, Any]] = {
         'name': 'Subreddit Discovery Scanner',
         'description': 'Scans investment subreddits (pennystocks, microcap) for DD opportunities',
         'default_interval_minutes': 240,  # Every 4 hours
-        'enabled_by_default': True,
+        # Off: Reddit 403s every non-browser client ("blocked by network
+        # security", Dec 2026). WSB data now comes from Tradestie/ApeWisdom.
+        'enabled_by_default': False,
         'icon': '👽'
     },
     'watchdog': {
