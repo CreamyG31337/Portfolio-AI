@@ -203,6 +203,7 @@ def process_executive_transactions(
     make it look public on the day it was traded.
     """
     from executive_ticker_resolver import classify_oge_asset_type, resolve_executive_asset
+    from web_dashboard.utils.congress_trade_normalize import normalize_amount, normalize_ticker
 
     cache = load_og_asset_cache(supabase_client)
     stats = {
@@ -255,12 +256,15 @@ def process_executive_transactions(
         if asset_type == "Stock" and resolution.asset_type not in (None, "", "Stock"):
             asset_type = resolution.asset_type
 
-        amount = str(txn.get("amount") or "").strip()
+        # Same canonical forms as the congress scraper and
+        # scripts/normalize_congress_trades.py: amount and ticker are part of
+        # the upsert key, so a different spelling would insert duplicates.
+        amount = normalize_amount(txn.get("amount"))
         trade_type = _normalize_trade_type(txn.get("type"))
         owner = "Self"
 
         trade_record = {
-            "ticker": resolution.ticker,
+            "ticker": normalize_ticker(resolution.ticker),
             "politician_id": politician_id,
             "chamber": EXECUTIVE_CHAMBER,
             "party": party,
