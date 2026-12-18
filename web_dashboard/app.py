@@ -2849,6 +2849,7 @@ def export_portfolio():
             client,
             "portfolio_positions",
             filters=filters,
+            order="id",
             max_rows=limit
         )
 
@@ -2889,6 +2890,8 @@ def export_trades():
             filters=filters,
             order="date",
             order_desc=True,
+            order_secondary="id",
+            order_secondary_desc=True,
             max_rows=limit
         )
 

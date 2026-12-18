@@ -92,7 +92,9 @@ def test_fetch_dividend_log_flask_includes_securities_join():
     mock_order.execute.return_value = mock_result
     mock_gte.order.return_value.execute.return_value = mock_result
     mock_order.range.return_value.execute.return_value = mock_result
+    mock_order.order.return_value.range.return_value.execute.return_value = mock_result
     mock_gte.order.return_value.range.return_value.execute.return_value = mock_result
+    mock_gte.order.return_value.order.return_value.range.return_value.execute.return_value = mock_result
 
     with patch('flask_data_utils.get_supabase_client_flask', return_value=mock_client), \
          patch('flask_data_utils.get_flask_cache_scope_id', return_value='test-user-123'), \

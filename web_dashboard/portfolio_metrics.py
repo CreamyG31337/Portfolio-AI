@@ -430,7 +430,7 @@ def get_user_investment_metrics(
                 "contributor, contributor_id, email, amount, contribution_type, timestamp"
             ).eq("fund", fund)
             
-            result = query.range(offset, offset + batch_size - 1).execute()
+            result = query.order("id").range(offset, offset + batch_size - 1).execute()
             
             if not result.data:
                 break

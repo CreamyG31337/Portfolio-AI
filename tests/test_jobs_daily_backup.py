@@ -82,6 +82,9 @@ class _FakeTableQuery:
             self._filter_active = True
         return self
 
+    def order(self, *_a, **_kw) -> _FakeTableQuery:
+        return self
+
     def range(self, lo: int, hi: int) -> _FakeTableQuery:
         self._range = (lo, hi)
         return self
@@ -484,6 +487,9 @@ def test_fetch_fund_trade_rows_filters_by_fund_and_paginates(monkeypatch):
         def eq(self, key, value):
             assert key == "fund"
             self._fund = value
+            return self
+
+        def order(self, *_a, **_kw):
             return self
 
         def range(self, lo, hi):

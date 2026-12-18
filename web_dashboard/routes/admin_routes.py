@@ -2933,6 +2933,8 @@ def _fetch_trade_log_batches(client, fund: str, batch_size: int = 1000) -> list:
         filters=[("fund", "eq", fund), ("reason", "neq", "DRIP")],
         order="date",
         order_desc=True,
+        order_secondary="id",
+        order_secondary_desc=True,
         page_size=batch_size,
     )
 
@@ -2988,6 +2990,7 @@ def api_recent_trades():
                 .eq("fund", fund)\
                 .neq("reason", "DRIP")\
                 .order("date", desc=True)\
+                .order("id", desc=True)\
                 .range(offset, offset + limit - 1)\
                 .execute()
             trades = data_res.data or []
@@ -3212,7 +3215,12 @@ def api_contributions_summary():
         client = SupabaseClient(use_service_role=True)
         
         from supabase_pagination import fetch_all_rows
-        rows = fetch_all_rows(client, "fund_contributions", select="contributor, fund, contribution_type, amount")
+        rows = fetch_all_rows(
+            client,
+            "fund_contributions",
+            select="contributor, fund, contribution_type, amount",
+            order="id",
+        )
         
         if not rows:
             return jsonify({"summary": []})
@@ -3471,7 +3479,7 @@ def _get_portfolio_tickers():
         from supabase_pagination import fetch_all_rows
 
         client = SupabaseClient(use_service_role=True)
-        rows = fetch_all_rows(client, "portfolio_positions", select="ticker")
+        rows = fetch_all_rows(client, "portfolio_positions", select="ticker", order="id")
         return {row["ticker"] for row in rows if row.get("ticker")}
     except Exception as e:
         logger.error(f"Error fetching portfolio tickers: {e}", exc_info=True)

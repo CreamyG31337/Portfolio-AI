@@ -141,6 +141,12 @@ _TABLE_PAGE_SIZE = 1000
 # Generous safety cap so a runaway pagination loop can never hang the
 # scheduler. None of the listed tables come anywhere near this in practice.
 _TABLE_SAFETY_ROW_LIMIT = 250_000
+# Primary/unique key columns for tables without an ``id`` column so range
+# pagination never skips or duplicates rows across page boundaries.
+_TABLE_ORDER_COLUMNS: dict[str, tuple[str, ...]] = {
+    "system_settings": ("key",),
+    "watched_tickers_v2": ("fund", "ticker"),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -291,6 +297,7 @@ def _fetch_fund_trade_rows(
             admin_client.supabase.table("trade_log")
             .select("*")
             .eq("fund", fund_name)
+            .order("id")
             .range(offset, offset + _TABLE_PAGE_SIZE - 1)
             .execute()
         )
@@ -616,15 +623,14 @@ def _fetch_full_table(client: Any, table_name: str) -> list[dict[str, Any]]:
 
     Stops at ``_TABLE_SAFETY_ROW_LIMIT`` rows defensively.
     """
+    order_cols = _TABLE_ORDER_COLUMNS.get(table_name, ("id",))
     all_rows: list[dict[str, Any]] = []
     offset = 0
     while True:
-        result = (
-            client.supabase.table(table_name)
-            .select("*")
-            .range(offset, offset + _TABLE_PAGE_SIZE - 1)
-            .execute()
-        )
+        query = client.supabase.table(table_name).select("*")
+        for col in order_cols:
+            query = query.order(col)
+        result = query.range(offset, offset + _TABLE_PAGE_SIZE - 1).execute()
         rows = result.data or []
         all_rows.extend(rows)
         if len(rows) < _TABLE_PAGE_SIZE:

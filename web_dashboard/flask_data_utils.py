@@ -224,6 +224,7 @@ def _get_positions_as_of_date_flask_cached(
             "portfolio_positions",
             "ticker, date, shares, price, cost_basis, pnl, total_value, currency, fund, securities(company_name, sector, industry, currency)",
             filters=filters,
+            order="id",
         )
 
         if not all_rows:
@@ -1180,7 +1181,9 @@ def _fetch_dividend_log_flask_cached(days_lookback: int = 365, fund: Optional[st
             "*, securities(company_name)",
             filters=filters,
             order="pay_date",
-            order_desc=True
+            order_desc=True,
+            order_secondary="id",
+            order_secondary_desc=True,
         )
 
         return all_rows
@@ -1251,7 +1254,8 @@ def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.Da
             "portfolio_positions",
             "ticker, date, shares, price, total_value, currency",
             filters=filters,
-            order="date"
+            order="date",
+            order_secondary="id",
         )
         
         if not all_rows:
@@ -1537,6 +1541,8 @@ def get_first_trade_dates_flask(fund: Optional[str] = None) -> Dict[str, datetim
             filters=filters,
             order="date",
             order_desc=True,
+            order_secondary="id",
+            order_secondary_desc=True,
         )
         if not rows:
             return {}
@@ -1706,6 +1712,7 @@ def fetch_unique_column_values_parallel(
     chunk_size: int = 1000,
     max_workers: int = 10,
     max_rows: int = 200000,
+    order_column: Optional[str] = None,
 ) -> List[str]:
     """Fetch all unique values of a column from a Supabase table using parallel chunked reads.
 
@@ -1770,11 +1777,16 @@ def fetch_unique_column_values_parallel(
         # 3. Fetch chunks in parallel
         all_values: set = set()
 
+        resolved_order_col = order_column or (
+            "ticker" if table in ("securities", "watched_tickers") else "id"
+        )
+
         def _fetch_chunk(range_tuple):
             start, end = range_tuple
             try:
                 result = supabase_client.supabase.table(table) \
                     .select(column) \
+                    .order(resolved_order_col) \
                     .range(start, end) \
                     .execute()
                 return {

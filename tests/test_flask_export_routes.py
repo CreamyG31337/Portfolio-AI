@@ -33,6 +33,7 @@ def test_export_portfolio_uses_fetch_all_rows(client) -> None:
         mock_fetch.call_args.args[0],
         "portfolio_positions",
         filters=[("fund", "eq", "TEST")],
+        order="id",
         max_rows=5000,
     )
 
@@ -58,6 +59,8 @@ def test_export_trades_uses_fetch_all_rows(client) -> None:
         filters=[("fund", "eq", "TEST")],
         order="date",
         order_desc=True,
+        order_secondary="id",
+        order_secondary_desc=True,
         max_rows=2500,
     )
 

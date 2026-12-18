@@ -103,6 +103,7 @@ def _load_securities_cache() -> Dict[str, str]:
                 client.supabase
                 .table("securities")
                 .select("ticker, company_name")
+                .order("ticker")
                 .range(offset, offset + batch_size - 1)
                 .execute()
             )

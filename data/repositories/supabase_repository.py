@@ -263,6 +263,7 @@ class SupabaseRepository(BaseRepository):
                 query = self.supabase.table("portfolio_positions") \
                     .select("*") \
                     .eq("fund", self.fund) \
+                    .order("id") \
                     .range(offset, offset + page_size - 1)
                 
                 if date_range:
@@ -547,7 +548,7 @@ class SupabaseRepository(BaseRepository):
                     start_date, end_date = date_range
                     query = query.gte("date", start_date.isoformat()).lte("date", end_date.isoformat())
                 
-                result = query.range(offset, offset + batch_size - 1).execute()
+                result = query.order("id").range(offset, offset + batch_size - 1).execute()
                 
                 if not result.data:
                     break
@@ -817,7 +818,9 @@ class SupabaseRepository(BaseRepository):
             while True:
                 query = self.supabase.table("latest_positions") \
                     .select("*") \
-                    .eq("fund", self.fund)
+                    .eq("fund", self.fund) \
+                    .order("fund") \
+                    .order("ticker")
                 
                 result = query.range(offset, offset + batch_size - 1).execute()
                 
@@ -912,7 +915,8 @@ class SupabaseRepository(BaseRepository):
                     .select("*") \
                     .eq("fund", self.fund) \
                     .gte("date", f"{date_str}T00:00:00Z") \
-                    .lte("date", f"{date_str}T23:59:59Z")
+                    .lte("date", f"{date_str}T23:59:59Z") \
+                    .order("id")
                 
                 result = query.range(offset, offset + batch_size - 1).execute()
                 
@@ -984,7 +988,7 @@ class SupabaseRepository(BaseRepository):
             offset = 0
             
             while True:
-                query = self.supabase.table("portfolio_positions").select("*").eq("ticker", ticker).eq("fund", self.fund)
+                query = self.supabase.table("portfolio_positions").select("*").eq("ticker", ticker).eq("fund", self.fund).order("id")
                 
                 result = query.range(offset, offset + batch_size - 1).execute()
                 
@@ -1062,7 +1066,7 @@ class SupabaseRepository(BaseRepository):
                 if target_fund:
                     query = query.eq("fund", target_fund)
                 
-                result = query.range(offset, offset + batch_size - 1).execute()
+                result = query.order("fund").order("ticker").range(offset, offset + batch_size - 1).execute()
                 
                 if not result.data:
                     break
@@ -1101,7 +1105,7 @@ class SupabaseRepository(BaseRepository):
             offset = 0
             
             while len(all_rows) < limit:
-                query = self.supabase.table("trade_log").select("*").order("date", desc=True)
+                query = self.supabase.table("trade_log").select("*").order("date", desc=True).order("id", desc=True)
                 if target_fund:
                     query = query.eq("fund", target_fund)
                 
@@ -1143,7 +1147,7 @@ class SupabaseRepository(BaseRepository):
             offset = 0
             
             while True:
-                query = self.supabase.table("portfolio_positions").select("fund")
+                query = self.supabase.table("portfolio_positions").select("fund").order("id")
                 
                 result = query.range(offset, offset + batch_size - 1).execute()
                 

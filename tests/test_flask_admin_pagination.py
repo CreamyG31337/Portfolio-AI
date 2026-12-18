@@ -24,6 +24,8 @@ def test_fetch_trade_log_batches_delegates_to_fetch_all_rows() -> None:
         filters=[("fund", "eq", "TEST"), ("reason", "neq", "DRIP")],
         order="date",
         order_desc=True,
+        order_secondary="id",
+        order_secondary_desc=True,
         page_size=1000,
     )
 

@@ -87,6 +87,7 @@ class TestFetchUniqueColumnValuesParallel(unittest.TestCase):
         mock_client.supabase.table.return_value = mock_table
         mock_table.select.return_value = mock_table
         mock_table.limit.return_value = mock_table
+        mock_table.order.return_value = mock_table
         mock_table.range.return_value = mock_table
 
         # First call is count query, subsequent calls are chunk fetches
@@ -147,6 +148,7 @@ class TestFetchUniqueColumnValuesParallel(unittest.TestCase):
         mock_client.supabase.table.return_value = mock_table
         mock_table.select.return_value = mock_table
         mock_table.limit.return_value = mock_table
+        mock_table.order.return_value = mock_table
         mock_table.range.return_value = mock_table
 
         # Count = 10000, so 2 chunks of 5000
@@ -196,6 +198,7 @@ class TestFetchTickersFromTable(unittest.TestCase):
         mock_table.select.return_value = mock_table
         mock_table.eq.return_value = mock_table
         mock_table.limit.return_value = mock_table
+        mock_table.order.return_value = mock_table
         mock_table.range.return_value = mock_table
         mock_table.execute.side_effect = [
             MockSupabaseResult(data=[], count=2),
@@ -219,6 +222,7 @@ class TestFetchTickersFromTable(unittest.TestCase):
         mock_client.supabase.table.return_value = mock_table
         mock_table.select.return_value = mock_table
         mock_table.limit.return_value = mock_table
+        mock_table.order.return_value = mock_table
         mock_table.range.return_value = mock_table
         mock_table.execute.side_effect = [
             MockSupabaseResult(data=[], count=1),

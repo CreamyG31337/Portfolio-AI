@@ -212,6 +212,8 @@ def _fetch_tickers_from_table(client, table: str, ticker_column: str = 'ticker',
         chunk_size = clamp_page_size(1000)
         chunks = page_ranges(total, chunk_size)
 
+        order_col = "ticker" if table in ("securities", "watched_tickers") else "id"
+
         def _fetch_chunk(range_tuple):
             start, end = range_tuple
             try:
@@ -219,7 +221,7 @@ def _fetch_tickers_from_table(client, table: str, ticker_column: str = 'ticker',
                 if extra_filter:
                     for col, val in extra_filter.items():
                         q = q.eq(col, val)
-                result = q.range(start, end).execute()
+                result = q.order(order_col).range(start, end).execute()
                 return {
                     row[ticker_column].upper()
                     for row in (result.data or [])

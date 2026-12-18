@@ -146,12 +146,17 @@ def preload_politician_states():
     # Create new politician with temp ID if no match found
     # Generate a deterministic temp ID based on name hash if no bioguide provided
     try:
-        result = client.supabase.table('politicians')\
-            .select('name, state')\
-            .execute()
+        from supabase_pagination import fetch_all_rows
+
+        rows = fetch_all_rows(
+            client,
+            'politicians',
+            'name, state',
+            order='id',
+        )
         
-        if result.data:
-            for pol in result.data:
+        if rows:
+            for pol in rows:
                 name = pol.get('name', '').strip()
                 state = pol.get('state')
                 if name and state:

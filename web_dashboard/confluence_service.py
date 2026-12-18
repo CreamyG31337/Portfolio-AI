@@ -295,6 +295,8 @@ def _fetch_signal_hits(
                 filters=[("analysis_date", "gte", cutoff)],
                 order="analysis_date",
                 order_desc=True,
+                order_secondary="id",
+                order_secondary_desc=True,
                 apply_query=apply_q
             )
             for row in rows:

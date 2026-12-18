@@ -489,7 +489,8 @@ def _process_performance_metrics_for_date(
         client,
         "portfolio_positions",
         select="fund, total_value, cost_basis, pnl, currency, date, total_value_base, cost_basis_base, pnl_base",
-        filters=filters
+        filters=filters,
+        order="id",
     )
     
     if not positions_data:

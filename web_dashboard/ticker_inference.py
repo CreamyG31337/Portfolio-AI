@@ -72,6 +72,7 @@ def _load_company_ticker_index() -> Dict[str, Set[str]]:
                 client.supabase
                 .table("securities")
                 .select("ticker, company_name")
+                .order("ticker")
                 .range(offset, offset + batch_size - 1)
                 .execute()
             )

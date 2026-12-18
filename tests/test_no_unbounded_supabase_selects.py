@@ -391,3 +391,55 @@ def test_unbounded_select_allowlist_has_no_stale_entries() -> None:
         "Remove stale entries from ALLOWLIST in tests/test_no_unbounded_supabase_selects.py:\n"
         + "\n".join(f"  {k}" for k in stale)
     )
+
+
+# Provably tiny tables/views (<< 1,000 rows) where unordered fetch_all_rows
+# cannot cross a page boundary.
+SMALL_TABLES_ORDER_OPTIONAL: set[str] = {
+    "funds",
+    "cash_balances",
+    "watched_tickers_v2",
+    "latest_positions",
+    "system_settings",
+    "fund_thesis",
+    "fund_thesis_pillars",
+    "contributors",
+    "contributor_access",
+    "user_profiles",
+    "user_funds",
+    "ai_analysis_skip_list",
+    "research_domain_health",
+}
+
+
+def test_fetch_all_rows_specifies_order_for_large_tables() -> None:
+    """Range paging without ORDER BY can skip or duplicate rows at page boundaries."""
+    violations: list[str] = []
+    for path in _iter_runtime_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        src = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            is_far = (isinstance(node.func, ast.Name) and node.func.id == "fetch_all_rows") or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "fetch_all_rows"
+            )
+            if not is_far:
+                continue
+            table = _const_str(node.args[1]) if len(node.args) > 1 else None
+            has_order = False
+            for kw in node.keywords:
+                if kw.arg == "table":
+                    table = _const_str(kw.value) or ast.unparse(kw.value)
+                elif kw.arg == "order" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    has_order = True
+            if not has_order and (table is None or table not in SMALL_TABLES_ORDER_OPTIONAL):
+                violations.append(f"  {rel}:{node.lineno} (table={table})")
+    assert not violations, (
+        "Found fetch_all_rows() calls without order= on non-tiny tables.\n"
+        "Pass order='id' (or order=<col>, order_secondary='id') for stable pagination:\n"
+        + "\n".join(violations)
+    )
