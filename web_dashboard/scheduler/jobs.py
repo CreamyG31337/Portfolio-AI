@@ -625,7 +625,20 @@ AVAILABLE_JOBS: Dict[str, Dict[str, Any]] = {
                 'type': 'number',
                 'default': 1,
                 'optional': True,
-                'description': 'Number of months back to scrape (None = all available trades)'
+                'description': (
+                    'Months back by transaction_date. Does not refill a disclosure gap. '
+                    'The daily run uses disclosure_days_back instead.'
+                )
+            },
+            'disclosure_days_back': {
+                'type': 'number',
+                # Keep equal to jobs_congress.DISCLOSURE_CATCHUP_DAYS (the cron kwargs).
+                'default': 90,
+                'optional': True,
+                'description': (
+                    'Keep disclosures from the last N days, including older trades, '
+                    'so an outage can catch up.'
+                )
             },
             'page_size': {
                 'type': 'number',
@@ -897,6 +910,7 @@ from scheduler.jobs_apewisdom import apewisdom_snapshot_job
 
 # Import congress jobs
 from scheduler.jobs_congress import (
+    DISCLOSURE_CATCHUP_DAYS,
     fetch_congress_trades_job,
     analyze_congress_trades_job,
     rescore_congress_sessions_job,
@@ -2235,7 +2249,10 @@ def register_default_jobs(scheduler) -> None:
     scheduler.pause_job('rescore_congress_sessions') # Ensure it's paused/manual only
     logger.info("Registered job: rescore_congress_sessions (Manual only)")
     
-    # Scrape Congress Trades - daily at 04:30 America/Los_Angeles (months_back=1)
+    # Scrape Congress Trades - daily at 04:30 America/Los_Angeles.
+    # disclosure_days_back (not months_back): pages are disclosure-ordered and
+    # filings lag the trade, so a 30-day transaction window never refills a gap
+    # left by an outage. apply=True writes; the seed script dry-runs otherwise.
     # Still runnable manually from the admin page with other parameters.
     scrape_triggers = AVAILABLE_JOBS['scrape_congress_trades'].get('cron_triggers', [])
     scrape_trigger_cfg = (
@@ -2250,14 +2267,17 @@ def register_default_jobs(scheduler) -> None:
             minute=scrape_trigger_cfg['minute'],
             timezone=scrape_trigger_cfg.get('timezone', 'America/Los_Angeles')
         ),
-        kwargs={'months_back': 1},
+        kwargs={'disclosure_days_back': DISCLOSURE_CATCHUP_DAYS, 'apply': True},
         id='scrape_congress_trades',
         name=f"{get_job_icon('scrape_congress_trades')} Scrape Congress Trades",
         replace_existing=True,
         max_instances=1,
         coalesce=True
     )
-    logger.info("Registered job: scrape_congress_trades (daily 04:30 America/Los_Angeles, months_back=1)")
+    logger.info(
+        "Registered job: scrape_congress_trades "
+        f"(daily 04:30 America/Los_Angeles, disclosure_days_back={DISCLOSURE_CATCHUP_DAYS})"
+    )
     
     # Congress trades job - nightly batches (Pacific time)
     if AVAILABLE_JOBS['congress_trades']['enabled_by_default']:

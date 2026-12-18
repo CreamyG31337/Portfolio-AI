@@ -87,6 +87,157 @@ def test_late_filing_on_a_page_does_not_end_the_backfill(seed) -> None:
     assert seed.reached_cutoff(date(2001, 1, 1), None) is False
 
 
+def test_disclosure_window_bounds_and_dry_run_default(seed) -> None:
+    start, end = seed.disclosure_window_bounds(
+        disclosure_days_back=90, today=date(2026, 12, 18)
+    )
+    assert start == date(2026, 9, 19)
+    assert end is None
+    # An explicit start wins over days_back.
+    start, end = seed.disclosure_window_bounds(
+        disclosure_from=date(2026, 11, 1),
+        disclosure_days_back=90,
+        today=date(2026, 12, 18),
+    )
+    assert (start, end) == (date(2026, 11, 1), None)
+    assert seed.in_disclosure_window(date(2026, 11, 1), start, None) is True
+    assert seed.in_disclosure_window(date(2026, 10, 31), start, None) is False
+    assert seed.in_disclosure_window(None, start, None) is False
+
+    assert seed.resolve_dry_run(dry_run_flag=False, apply_flag=False, window_requested=True) is True
+    assert seed.resolve_dry_run(dry_run_flag=False, apply_flag=True, window_requested=True) is False
+    assert seed.resolve_dry_run(
+        dry_run_flag=False, apply_flag=False, window_requested=False
+    ) is False
+    with pytest.raises(ValueError, match="only one of"):
+        seed.resolve_dry_run(dry_run_flag=True, apply_flag=True, window_requested=True)
+
+
+def _drive_mapped(seed, monkeypatch, pages, **kwargs):
+    """Drive the page loop. ``pages`` is a list of raw trade dicts (one page each)."""
+    from unittest.mock import MagicMock
+
+    fetched: list[int] = []
+    upserts: list[tuple] = []
+    queue = list(pages)
+
+    def fake_fetch(url: str):
+        fetched.append(int(url.rsplit("page=", 1)[1]))
+        return NEXT
+
+    def fake_extract(_html: str):
+        return list(queue[0] if len(queue) == 1 else queue.pop(0))
+
+    def fake_map(tr):
+        if tr.get("tx") is None:
+            return None
+        return {
+            "transaction_date": tr["tx"],
+            "disclosure_date": tr["disc"],
+            "ticker": "AAPL",
+            "politician": "Nancy Pelosi",
+            "amount": "$1,001 - $15,000",
+            "type": "Purchase",
+            "owner": "Self",
+        }
+
+    client = MagicMock()
+
+    def _upsert(payload, on_conflict=None):
+        upserts.append((payload, on_conflict))
+        return MagicMock()
+
+    client.supabase.table.return_value.upsert.side_effect = _upsert
+    monkeypatch.setattr(seed, "get_web_fetch_client", lambda: MagicMock(check_health=lambda: False))
+    monkeypatch.setattr(seed, "fetch_page_direct", fake_fetch)
+    monkeypatch.setattr(seed, "extract_trade_data_from_html", fake_extract)
+    monkeypatch.setattr(seed, "map_trade_to_schema", fake_map)
+    monkeypatch.setattr(seed.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "web_dashboard.utils.politician_mapping.lookup_politician_metadata",
+        lambda *_a, **_k: {
+            "politician_id": 7,
+            "party": "D",
+            "state": "CA",
+            "chamber": "House",
+        },
+    )
+    import supabase_client
+
+    monkeypatch.setattr(supabase_client, "SupabaseClient", lambda **_k: client)
+    ok = seed.seed_congress_trades(**kwargs)
+    kept = [
+        row
+        for payload, _conflict in upserts
+        if isinstance(payload, list)
+        for row in payload
+        if isinstance(row, dict) and row.get("politician_id") == 7
+    ]
+    return ok, fetched, kept, upserts
+
+
+def test_months_back_drops_old_transactions_even_when_just_disclosed(seed, monkeypatch) -> None:
+    """The transaction-date window is why an outage does not catch up."""
+    pages = [
+        [{"_txId": i, "tx": "2020-01-01", "disc": "2026-11-15"}] for i in range(1, 5)
+    ]
+    ok, fetched, kept, _upserts = _drive_mapped(seed, monkeypatch, pages, months_back=1)
+    assert ok is True
+    assert fetched == [1, 2, 3]
+    assert kept == []
+
+
+def test_disclosure_window_keeps_late_filings_and_stops_on_disclosure_date(
+    seed, monkeypatch
+) -> None:
+    # months_back=1 would drop every row (transaction dates are 2020) and stop
+    # on transaction date. The disclosure window must override that.
+    pages = [
+        [{"_txId": 1, "tx": "2020-01-01", "disc": "2026-12-10"}],
+        [{"_txId": 2, "tx": "2020-06-01", "disc": "2026-11-15"}],
+        [{"_txId": 3, "tx": "2020-01-01", "disc": "2026-10-15"}],
+        [{"_txId": 4, "tx": "2020-01-01", "disc": "2026-10-14"}],
+        [{"_txId": 5, "tx": "2020-01-01", "disc": "2026-10-13"}],
+        [{"_txId": 6, "tx": "2026-11-01", "disc": "2026-11-20"}],
+    ]
+    ok, fetched, kept, upserts = _drive_mapped(
+        seed,
+        monkeypatch,
+        pages,
+        months_back=1,
+        disclosure_from=date(2026, 11, 1),
+        disclosure_to=date(2026, 12, 31),
+        dry_run=False,
+    )
+    assert ok is True
+    assert fetched == [1, 2, 3, 4, 5]
+    discs = sorted(row["disclosure_date"] for row in kept)
+    assert discs == ["2026-11-15", "2026-12-10"]
+    assert all(row["transaction_date"].startswith("2020-") for row in kept)
+    conflicts = [c for payload, c in upserts if isinstance(payload, list) and payload and payload[0].get("politician_id") == 7]
+    assert conflicts
+    assert set(conflicts) == {"politician_id,ticker,transaction_date,amount,type,owner"}
+
+
+def test_disclosure_window_dry_run_does_not_upsert(seed, monkeypatch, capsys) -> None:
+    pages = [[{"_txId": 1, "tx": "2020-01-01", "disc": "2026-11-15"}]]
+    ok, fetched, kept, upserts = _drive_mapped(
+        seed,
+        monkeypatch,
+        pages,
+        disclosure_from=date(2026, 11, 1),
+        max_pages=1,
+        dry_run=True,
+    )
+    assert ok is True
+    assert fetched == [1]
+    assert kept == []
+    assert upserts == []
+    out = capsys.readouterr().out
+    assert "DRY RUN would upsert 1 trades" in out
+    assert "skipped database upserts" in out
+
+
 def test_session_backfill_imports_grouping_from_web_dashboard() -> None:
     src = (_SCRIPTS / "backfill_congress_sessions.py").read_text()
     assert "\nfrom utils.grouping import" not in src  # root `utils` shadows web_dashboard/utils

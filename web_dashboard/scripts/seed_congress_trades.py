@@ -1484,6 +1484,74 @@ def page_has_next_data(html: Optional[str]) -> bool:
     return bool(html) and ("__next_f.push" in html or has_trade_rows(html))
 
 
+def parse_iso_date(value: Any) -> Optional[date]:
+    """Parse a date or ``YYYY-MM-DD`` string. Anything else is None."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def disclosure_window_bounds(
+    *,
+    disclosure_from: Optional[date] = None,
+    disclosure_to: Optional[date] = None,
+    disclosure_days_back: Optional[int] = None,
+    today: Optional[date] = None,
+) -> tuple[Optional[date], Optional[date]]:
+    """Inclusive disclosure-date window. ``days_back`` fills the start when omitted."""
+    start = disclosure_from
+    if start is None and disclosure_days_back is not None:
+        start = (today or datetime.now().date()) - timedelta(days=int(disclosure_days_back))
+    if start is not None and disclosure_to is not None and start > disclosure_to:
+        raise ValueError(f"disclosure window start {start} is after end {disclosure_to}")
+    return start, disclosure_to
+
+
+def in_disclosure_window(
+    disclosure: Optional[date],
+    start: Optional[date],
+    end: Optional[date],
+) -> bool:
+    """True when ``disclosure`` is inside the inclusive window.
+
+    A missing date is outside. ``None`` start or end is unbounded on that side.
+    """
+    if disclosure is None:
+        return False
+    if start is not None and disclosure < start:
+        return False
+    if end is not None and disclosure > end:
+        return False
+    return True
+
+
+def resolve_dry_run(*, dry_run_flag: bool, apply_flag: bool, window_requested: bool) -> bool:
+    """Disclosure-window runs dry-run unless ``--apply`` is passed.
+
+    ``--months-back`` without a disclosure window still writes, matching the
+    historical seeder. ``--dry-run`` forces a no-write run either way.
+    """
+    if apply_flag and dry_run_flag:
+        raise ValueError("pass only one of --apply and --dry-run")
+    if dry_run_flag:
+        return True
+    if apply_flag:
+        return False
+    if window_requested:
+        return True
+    return False
+
+
 def reached_cutoff(newest_on_page: Any, cutoff_date: Optional[datetime]) -> bool:
     """True when every trade on the page is older than the cutoff (see the page loop)."""
     if cutoff_date is None or newest_on_page is None:
@@ -1491,7 +1559,17 @@ def reached_cutoff(newest_on_page: Any, cutoff_date: Optional[datetime]) -> bool
     return newest_on_page < cutoff_date.date()
 
 
-def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100, max_pages: Optional[int] = None, start_page: int = 1, skip_recent: bool = False) -> Optional[bool]:
+def seed_congress_trades(
+    months_back: Optional[int] = None,
+    page_size: int = 100,
+    max_pages: Optional[int] = None,
+    start_page: int = 1,
+    skip_recent: bool = False,
+    disclosure_from: Optional[date] = None,
+    disclosure_to: Optional[date] = None,
+    disclosure_days_back: Optional[int] = None,
+    dry_run: bool = False,
+) -> Optional[bool]:
     """Main seeder function - scrapes historical data from source"""
     print("=" * 70)
     print("CONGRESS TRADES HISTORY SEEDER")
@@ -1535,13 +1613,30 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
     else:
         print(f"📊 Processing all trades (existing records will be updated via upsert if they match)")
     
-    # Calculate cutoff date (only if months_back is specified)
+    # Calculate cutoff date (only if months_back is specified).
+    # This cutoff is on transaction_date. It cannot refill a disclosure gap:
+    # pages are ordered by disclosure date, and filings lag the trade by ~24 days
+    # (p95 ~41). After an outage, those disclosures age out of a 30-day
+    # transaction window and are dropped. Pass a disclosure window instead.
     cutoff_date = None
     if months_back is not None:
         cutoff_date = datetime.now() - timedelta(days=months_back * 30)
         print(f"📉 Starting Data Scrape (Target: Trades after {cutoff_date.date()})...")
     else:
         print(f"📉 Starting Data Scrape (No date limit - importing all available trades)...")
+
+    disc_from, disc_to = disclosure_window_bounds(
+        disclosure_from=disclosure_from,
+        disclosure_to=disclosure_to,
+        disclosure_days_back=disclosure_days_back,
+    )
+    use_disclosure_window = disc_from is not None or disc_to is not None
+    if use_disclosure_window:
+        mode = "DRY RUN" if dry_run else "APPLY"
+        print(
+            f"📅 Disclosure window ({mode}): {disc_from or 'earliest'} .. {disc_to or 'latest'}"
+        )
+        print("   Keeping rows by disclosure_date, including older transaction dates.")
     print(f"   Using page size: {page_size}")
     if start_page > 1:
         print(f"   ⚠️  Starting from page {start_page}")
@@ -1708,6 +1803,8 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             page_in_window = 0
             oldest_on_page = None
             newest_on_page = None
+            oldest_disclosure_on_page = None
+            newest_disclosure_on_page = None
             
             for trade in trades:
                 try:
@@ -1731,6 +1828,18 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                         oldest_on_page = tx_date
                     if newest_on_page is None or tx_date > newest_on_page:
                         newest_on_page = tx_date
+                    disc_date = parse_iso_date(mapped_record.get("disclosure_date"))
+                    if disc_date is not None:
+                        if (
+                            newest_disclosure_on_page is None
+                            or disc_date > newest_disclosure_on_page
+                        ):
+                            newest_disclosure_on_page = disc_date
+                        if (
+                            oldest_disclosure_on_page is None
+                            or disc_date < oldest_disclosure_on_page
+                        ):
+                            oldest_disclosure_on_page = disc_date
                     
                     # Skip if skip_recent is enabled and this trade is on or after the most recent trade
                     # This allows continuing where we left off when importing historical data
@@ -1738,8 +1847,13 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                         total_skipped += 1
                         continue
                     
-                    # Only add records that are after cutoff date (if cutoff is specified)
-                    if cutoff_date is None or tx_date >= cutoff_date.date():
+                    # Disclosure window keeps late filings whose transaction_date is
+                    # already outside months_back. Otherwise keep the transaction cutoff.
+                    if use_disclosure_window:
+                        keep = in_disclosure_window(disc_date, disc_from, disc_to)
+                    else:
+                        keep = cutoff_date is None or tx_date >= cutoff_date.date()
+                    if keep:
                         page_in_window += 1
                         page_records.append(mapped_record)
                 
@@ -1838,7 +1952,7 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
                 print(f"   ⚠️  Skipped {skipped_no_politician} trades (politician not in DB)")
 
             # Upsert securities (Company Names)
-            if securities_to_upsert:
+            if securities_to_upsert and not dry_run:
                 try:
                     securities_data = [
                         {'ticker': t, 'company_name': n} 
@@ -1858,26 +1972,30 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
 
             # Insert records in batch
             if page_records:
-                try:
-                    result = client.supabase.table("congress_trades")\
-                        .upsert(
-                            page_records,
-                            on_conflict=CONGRESS_TRADE_UPSERT_ON_CONFLICT
-                        )\
-                        .execute()
-                    
+                date_range = f"(Oldest: {oldest_on_page}"
+                if newest_on_page and newest_on_page != oldest_on_page:
+                    date_range += f", Newest: {newest_on_page}"
+                date_range += ")"
+                if dry_run:
                     page_added = len(page_records)
                     total_added += page_added
-                    
-                    date_range = f"(Oldest: {oldest_on_page}"
-                    if newest_on_page and newest_on_page != oldest_on_page:
-                        date_range += f", Newest: {newest_on_page}"
-                    date_range += ")"
-                    print(f"   ✅ Saved {page_added} trades. {date_range}")
-                    
-                except Exception as e:
-                    total_errors += len(page_records)
-                    print(f"   ⚠️  Error inserting batch: {e}")
+                    print(f"   DRY RUN would upsert {page_added} trades. {date_range}")
+                else:
+                    try:
+                        result = client.supabase.table("congress_trades")\
+                            .upsert(
+                                page_records,
+                                on_conflict=CONGRESS_TRADE_UPSERT_ON_CONFLICT
+                            )\
+                            .execute()
+                        
+                        page_added = len(page_records)
+                        total_added += page_added
+                        print(f"   ✅ Saved {page_added} trades. {date_range}")
+                        
+                    except Exception as e:
+                        total_errors += len(page_records)
+                        print(f"   ⚠️  Error inserting batch: {e}")
             else:
                 # No new records on this page - might be all duplicates
                 if newest_on_page and most_recent_trade_date and newest_on_page >= most_recent_trade_date:
@@ -1887,28 +2005,47 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             # *disclosure*, not transaction date, and late filers disclose trades from
             # months or years back -- so stopping on the oldest trade on a page ended an
             # 11-month backfill after ~3 pages (2026-11-03). Use the newest instead.
-            # A page with zero mapped trades (newest_on_page is None) must NOT reset the counter.
-            if newest_on_page is not None:
-                if reached_cutoff(newest_on_page, cutoff_date):
+            # A disclosure-date window must stop on disclosure date too: stopping on
+            # transaction date halts inside a missed disclosure range (the Nov 2026
+            # gap, where months_back=1 had already aged the filings out).
+            # A page with zero mapped trades (newest is None) must NOT reset the counter.
+            if use_disclosure_window and disc_from is not None:
+                stop_newest = newest_disclosure_on_page
+                stop_cutoff = datetime.combine(disc_from, datetime.min.time())
+            else:
+                stop_newest = newest_on_page
+                stop_cutoff = cutoff_date
+            if stop_newest is not None:
+                if reached_cutoff(stop_newest, stop_cutoff):
                     old_pages_in_a_row += 1
                     if old_pages_in_a_row >= CUTOFF_STOP_CONSECUTIVE_PAGES:
                         print(
                             f"🛑 {old_pages_in_a_row} pages in a row before cutoff "
-                            f"(newest {newest_on_page}). Stopping."
+                            f"(newest {stop_newest}). Stopping."
                         )
                         break
                     print(f"   Page {page} entirely before cutoff (late filings?); continuing.")
                 else:
                     old_pages_in_a_row = 0
 
-            # Hard stop when months_back is set: stop after 25 consecutive pages with no in-window trade.
-            if cutoff_date is not None:
+            # Pages entirely newer than --disclosure-to are not "no in-window" pages.
+            # Counting them would hard-stop before the window when the end date is
+            # in the past and recent pages come first.
+            page_is_after_window = (
+                use_disclosure_window
+                and disc_to is not None
+                and oldest_disclosure_on_page is not None
+                and oldest_disclosure_on_page > disc_to
+            )
+            # Hard stop when a window is set: 25 consecutive pages with no in-window trade.
+            if (cutoff_date is not None or use_disclosure_window) and not page_is_after_window:
                 if page_in_window == 0:
                     no_in_window_pages_in_a_row += 1
                     if no_in_window_pages_in_a_row >= NO_IN_WINDOW_STOP_CONSECUTIVE_PAGES:
+                        bound = disc_from if use_disclosure_window else cutoff_date.date()
                         print(
                             f"🛑 {no_in_window_pages_in_a_row} consecutive pages with no in-window "
-                            f"trade (cutoff {cutoff_date.date()}). Stopping."
+                            f"trade (window start {bound}). Stopping."
                         )
                         break
                 else:
@@ -1941,21 +2078,25 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
             break
     
     # Quarantine known-bad disclosures (fingerprint registry; fresh-DB safe)
-    try:
-        from utils.congress_trade_quality import apply_trade_quality_overrides
+    if dry_run:
+        print("DRY RUN: skipped database upserts and quality overrides")
+    else:
+        try:
+            from utils.congress_trade_quality import apply_trade_quality_overrides
 
-        quality_stats = apply_trade_quality_overrides(client)
-        print(f"Quality overrides: {quality_stats}")
-    except Exception as quality_err:
-        logger.warning("Congress trade quality overrides failed: %s", quality_err)
-        print(f"⚠️  Quality overrides failed: {quality_err}")
+            quality_stats = apply_trade_quality_overrides(client)
+            print(f"Quality overrides: {quality_stats}")
+        except Exception as quality_err:
+            logger.warning("Congress trade quality overrides failed: %s", quality_err)
+            print(f"⚠️  Quality overrides failed: {quality_err}")
 
     unmatched_suffix = ""
     if unmatched_politicians:
         sample = ", ".join(unmatched_politicians[:10])
         unmatched_suffix = f", unmatched({len(unmatched_politicians)})=[{sample}]"
+    summary_prefix = "DRY RUN " if dry_run else ""
     summary_line = (
-        f"SUMMARY: pages={pages_processed}, pages_skipped={pages_skipped}, "
+        f"{summary_prefix}SUMMARY: pages={pages_processed}, pages_skipped={pages_skipped}, "
         f"extracted={total_extracted}, mapped={total_mapped}, upserted={total_added}, "
         f"skipped_non_equity={total_skipped_non_equity}, "
         f"skipped_unmapped={total_skipped_unmapped}, "
@@ -1975,6 +2116,13 @@ def seed_congress_trades(months_back: Optional[int] = None, page_size: int = 100
         print(f"⚠️  INCOMPLETE: {incomplete_reason}")
     print()
     return incomplete_reason is None
+
+
+def _parse_cli_date(value: str) -> date:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD, got {value!r}") from exc
 
 
 if __name__ == "__main__":
@@ -2008,10 +2156,67 @@ if __name__ == "__main__":
         action='store_true',
         help='Skip trades on or after the most recent trade date (useful for continuing historical import where you left off)'
     )
-    
+    parser.add_argument(
+        '--disclosure-from',
+        type=_parse_cli_date,
+        default=None,
+        help=(
+            'Inclusive disclosure-date start (YYYY-MM-DD). '
+            'Keeps older transaction dates disclosed in the window. Dry-run unless --apply.'
+        ),
+    )
+    parser.add_argument(
+        '--disclosure-to',
+        type=_parse_cli_date,
+        default=None,
+        help='Inclusive disclosure-date end (YYYY-MM-DD). Omit to include every newer disclosure.',
+    )
+    parser.add_argument(
+        '--disclosure-days-back',
+        type=int,
+        default=None,
+        help=(
+            'Disclosure-date lookback in days (today minus N). '
+            'Ignored when --disclosure-from is set. Dry-run unless --apply.'
+        ),
+    )
+    parser.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Count without writing. Default when a disclosure window is set.',
+    )
+    parser.add_argument(
+        '--apply',
+        action='store_true',
+        help='Write disclosure-window upserts. Required for that window to touch the database.',
+    )
+
     args = parser.parse_args()
+    window_requested = (
+        args.disclosure_from is not None
+        or args.disclosure_to is not None
+        or args.disclosure_days_back is not None
+    )
     try:
-        ok = seed_congress_trades(months_back=args.months_back, page_size=args.page_size, max_pages=args.max_pages, start_page=args.start_page, skip_recent=args.skip_recent)
+        dry_run = resolve_dry_run(
+            dry_run_flag=args.dry_run,
+            apply_flag=args.apply,
+            window_requested=window_requested,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        ok = seed_congress_trades(
+            months_back=args.months_back,
+            page_size=args.page_size,
+            max_pages=args.max_pages,
+            start_page=args.start_page,
+            skip_recent=args.skip_recent,
+            disclosure_from=args.disclosure_from,
+            disclosure_to=args.disclosure_to,
+            disclosure_days_back=args.disclosure_days_back,
+            dry_run=dry_run,
+        )
     except ParserBrokenError:
         sys.exit(1)
     # Non-zero so scrape_congress_trades_job reports failure instead of "success"

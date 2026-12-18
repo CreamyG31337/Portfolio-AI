@@ -204,16 +204,22 @@ def test_hard_stop_after_25_consecutive_pages_with_no_in_window_trade(seed, monk
     assert len(fetched) == 25
 
 
-def test_schedule_registration_is_daily_0430_la_months_back_1(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_schedule_registration_is_daily_0430_la_disclosure_catchup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     from web_dashboard.scheduler.jobs import AVAILABLE_JOBS, register_default_jobs
+    from web_dashboard.scheduler.jobs_congress import DISCLOSURE_CATCHUP_DAYS
 
     cfg = AVAILABLE_JOBS["scrape_congress_trades"]
     assert cfg["enabled_by_default"] is True
     assert cfg["cron_triggers"] == [
         {"hour": 4, "minute": 30, "timezone": "America/Los_Angeles"}
     ]
+    # Manual historical scrapes can still pass a transaction-date window.
     assert cfg["parameters"]["months_back"]["default"] == 1
+    assert cfg["parameters"]["disclosure_days_back"]["default"] == DISCLOSURE_CATCHUP_DAYS
+    assert DISCLOSURE_CATCHUP_DAYS >= 90
 
     class _Sched:
         def __init__(self) -> None:
@@ -234,7 +240,13 @@ def test_schedule_registration_is_daily_0430_la_months_back_1(monkeypatch: pytes
     assert "scrape_congress_trades" in sched.jobs
     assert "scrape_congress_trades" not in sched.paused
     job = sched.jobs["scrape_congress_trades"]
-    assert job["kwargs"] == {"months_back": 1}
+    # Daily run refills missed disclosures. months_back=1 on transaction_date
+    # cannot: filings lag the trade, so an outage ages out of that window.
+    assert job["kwargs"] == {
+        "disclosure_days_back": DISCLOSURE_CATCHUP_DAYS,
+        "apply": True,
+    }
+    assert "months_back" not in job["kwargs"]
     assert job["max_instances"] == 1
     assert job["coalesce"] is True
     trig = job["trigger"]
@@ -286,6 +298,48 @@ def test_job_wrapper_records_params_and_summary_in_message(monkeypatch: pytest.M
     assert "skipped_unmapped=1" in msg
     assert "skipped_no_politician=2" in msg
     assert "Jane Doe" in msg
+
+
+def test_job_command_applies_disclosure_lookback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from web_dashboard.scheduler import jobs_congress
+
+    cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self._lines = ["SUMMARY: pages=1, upserted=1\n", ""]
+            self.stdout = self
+
+        def readline(self) -> str:
+            return self._lines.pop(0) if self._lines else ""
+
+        def close(self) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    def _popen(cmd, **_k):
+        cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr("subprocess.Popen", _popen)
+    monkeypatch.setattr(jobs_congress, "_run_congress_session_backfill", lambda _p: None)
+    monkeypatch.setattr(jobs_congress, "log_job_execution", lambda *a, **k: None)
+    monkeypatch.setattr("utils.job_tracking.mark_job_started", lambda *a, **k: None)
+    monkeypatch.setattr("utils.job_tracking.mark_job_completed", lambda *a, **k: None)
+
+    jobs_congress.scrape_congress_trades_job(
+        disclosure_days_back=jobs_congress.DISCLOSURE_CATCHUP_DAYS,
+        apply=True,
+    )
+
+    cmd = cmds[0]
+    assert "--disclosure-days-back" in cmd
+    days_flag = cmd.index("--disclosure-days-back")
+    assert cmd[days_flag + 1] == str(jobs_congress.DISCLOSURE_CATCHUP_DAYS)
+    assert "--apply" in cmd
+    assert "--months-back" not in cmd
 
 
 _FIXTURES = Path(__file__).resolve().parent / "fixtures" / "capitoltrades"

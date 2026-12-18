@@ -1059,18 +1059,41 @@ def _run_congress_session_backfill(project_root: Path) -> None:
         logger.warning(f"Session backfill failed: {backfill_err}; new trades may need manual backfill.")
 
 
-def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int = 100, max_pages: Optional[int] = None, start_page: int = 1, skip_recent: bool = False) -> None:
+# Daily scrape looks back on disclosure_date, not transaction_date.
+# Filings lag the trade by ~24 days median / ~41 days at p95. A months_back=1
+# transaction cutoff drops disclosures missed during an outage once those
+# trades are older than 30 days, so the job never catches up (Nov 2026).
+# 90 days covers that lag plus a six-week outage.
+DISCLOSURE_CATCHUP_DAYS = 90
+
+
+def scrape_congress_trades_job(
+    months_back: Optional[int] = None,
+    page_size: int = 100,
+    max_pages: Optional[int] = None,
+    start_page: int = 1,
+    skip_recent: bool = False,
+    disclosure_days_back: Optional[int] = None,
+    disclosure_from: Optional[str] = None,
+    disclosure_to: Optional[str] = None,
+    apply: bool = False,
+) -> None:
     """Manual job: Scrape congressional trades from external source.
 
     This job scrapes historical congressional trading data
     using BeautifulSoup and FlareSolverr (if available) to bypass Cloudflare.
     
     Args:
-        months_back: Number of months back to scrape (None = all available)
+        months_back: Number of months back to scrape by transaction_date (None = all available).
+            Does not refill a disclosure gap after an outage.
         page_size: Number of trades per page (default: 100)
         max_pages: Maximum number of pages to process (None = unlimited)
         start_page: Page number to start from (default: 1)
         skip_recent: Skip trades on or after most recent trade date (default: False)
+        disclosure_days_back: Keep disclosures from the last N days, including older trades.
+        disclosure_from: Inclusive disclosure-date start (YYYY-MM-DD).
+        disclosure_to: Inclusive disclosure-date end (YYYY-MM-DD).
+        apply: Write disclosure-window rows. Without this, a disclosure window dry-runs.
     
     Robots.txt enforcement: Controlled by ENABLE_ROBOTS_TXT_CHECKS environment variable.
     When enabled, checks robots.txt before accessing the congress trades scraping source.
@@ -1116,7 +1139,13 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
         # Import job tracking
         from utils.job_tracking import mark_job_started, mark_job_completed, mark_job_failed
         
-        logger.info(f"Starting congress trades scraping job (months_back={months_back}, page_size={page_size}, max_pages={max_pages}, start_page={start_page}, skip_recent={skip_recent})...")
+        logger.info(
+            "Starting congress trades scraping job "
+            f"(months_back={months_back}, disclosure_days_back={disclosure_days_back}, "
+            f"disclosure_from={disclosure_from}, disclosure_to={disclosure_to}, apply={apply}, "
+            f"page_size={page_size}, max_pages={max_pages}, start_page={start_page}, "
+            f"skip_recent={skip_recent})..."
+        )
         
         # Mark job as started
         mark_job_started('scrape_congress_trades', target_date)
@@ -1158,6 +1187,14 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
             cmd.extend(['--start-page', str(int(start_page))])
         if skip_recent:
             cmd.append('--skip-recent')
+        if disclosure_days_back is not None:
+            cmd.extend(['--disclosure-days-back', str(int(disclosure_days_back))])
+        if disclosure_from:
+            cmd.extend(['--disclosure-from', str(disclosure_from)])
+        if disclosure_to:
+            cmd.extend(['--disclosure-to', str(disclosure_to)])
+        if apply:
+            cmd.append('--apply')
         
         logger.info(f"Executing command: {' '.join(cmd)}")
         logger.info(f"Working Directory: {str(project_root)}")
@@ -1195,7 +1232,8 @@ def scrape_congress_trades_job(months_back: Optional[int] = None, page_size: int
         return_code = process.wait()
 
         params_summary = (
-            f"params(months_back={months_back}, start_page={start_page}, max_pages={max_pages})"
+            f"params(months_back={months_back}, disclosure_days_back={disclosure_days_back}, "
+            f"apply={apply}, start_page={start_page}, max_pages={max_pages})"
         )
         summary_lines = [line for line in full_output if line.startswith("SUMMARY:")]
         parser_broken_lines = [
