@@ -968,16 +968,26 @@ def update_portfolio_prices_job(
                         # date, so a missing row would hide the position from holdings entirely
                         # until the next successful fetch.
                         try:
+                            from supabase_pagination import fetch_all_rows
+
                             prior_bound = datetime.combine(target_date, dt_time(0, 0, 0)).isoformat()
-                            prev_rows = client.supabase.table("portfolio_positions")\
-                                .select("ticker,price,date")\
-                                .eq("fund", fund_name)\
-                                .in_("ticker", failed_tickers)\
-                                .lt("date", prior_bound)\
-                                .order("date", desc=True)\
-                                .execute()
+                            failed_snapshot = list(failed_tickers)
+                            prev_rows = fetch_all_rows(
+                                client,
+                                "portfolio_positions",
+                                "ticker,price,date",
+                                filters=[
+                                    ("fund", "eq", fund_name),
+                                    ("date", "lt", prior_bound),
+                                ],
+                                order="date",
+                                order_desc=True,
+                                order_secondary="id",
+                                order_secondary_desc=True,
+                                apply_query=lambda q, t=failed_snapshot: q.in_("ticker", t),
+                            )
                             last_price_by_ticker = {}
-                            for row in prev_rows.data or []:
+                            for row in prev_rows:
                                 t = row.get('ticker')
                                 if t and t not in last_price_by_ticker and row.get('price') is not None:
                                     last_price_by_ticker[t] = Decimal(str(row['price']))

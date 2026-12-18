@@ -333,17 +333,24 @@ def startup_performance_metrics_backfill() -> None:
         cutoff_date = (datetime.now(et) - timedelta(days=90)).date()
         
         # Get all dates from portfolio_positions (after cutoff)
+        from supabase_pagination import fetch_all_rows
+
         pp_dates_by_fund: dict[str, set] = {}
         for fund_name in fund_names:
-            result = client.supabase.table("portfolio_positions")\
-                .select("date")\
-                .eq("fund", fund_name)\
-                .gte("date", cutoff_date.isoformat())\
-                .execute()
+            rows = fetch_all_rows(
+                client,
+                "portfolio_positions",
+                "date",
+                filters=[
+                    ("fund", "eq", fund_name),
+                    ("date", "gte", cutoff_date.isoformat()),
+                ],
+                order="id",
+            )
             
-            if result.data:
+            if rows:
                 dates = set()
-                for row in result.data:
+                for row in rows:
                     dt = pd.to_datetime(row['date']).date()
                     dates.add(dt)
                 pp_dates_by_fund[fund_name] = dates

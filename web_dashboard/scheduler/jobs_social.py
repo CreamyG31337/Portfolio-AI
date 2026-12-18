@@ -244,11 +244,17 @@ def fetch_social_sentiment_job() -> None:
         
         # 2. Get tickers from latest_positions (owned positions)
         try:
-            positions_result = supabase_client.supabase.table("latest_positions")\
-                .select("ticker")\
-                .execute()
+            from supabase_pagination import fetch_all_rows
+
+            positions_rows = fetch_all_rows(
+                supabase_client,
+                "latest_positions",
+                "ticker",
+                order="fund",
+                order_secondary="ticker",
+            )
             
-            owned_tickers = list(set([row['ticker'] for row in positions_result.data if row.get('ticker')]))
+            owned_tickers = list(set([row['ticker'] for row in positions_rows if row.get('ticker')]))
             logger.info(f"Found {len(owned_tickers)} tickers from latest positions")
         except Exception as e:
             logger.warning(f"Failed to fetch tickers from latest_positions: {e}")

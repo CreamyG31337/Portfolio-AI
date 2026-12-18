@@ -46,18 +46,23 @@ def legacy_sum_shares_before_ex(fund: str, ticker: str, ex_date: date, client: A
     ex_datetime = datetime.combine(ex_date, dt_time(0, 0, 0))
     ex_datetime_str = ex_datetime.isoformat()
 
-    trades_result = (
-        client.supabase.table("trade_log")
-        .select("shares")
-        .eq("fund", fund)
-        .eq("ticker", ticker)
-        .lt("date", ex_datetime_str)
-        .order("date")
-        .execute()
+    from supabase_pagination import fetch_all_rows
+
+    trades_rows = fetch_all_rows(
+        client,
+        "trade_log",
+        "shares",
+        filters=[
+            ("fund", "eq", fund),
+            ("ticker", "eq", ticker),
+            ("date", "lt", ex_datetime_str),
+        ],
+        order="date",
+        order_secondary="id",
     )
 
     total = Decimal("0")
-    for trade in trades_result.data or []:
+    for trade in trades_rows:
         total += Decimal(str(trade.get("shares", 0) or 0))
     return total
 

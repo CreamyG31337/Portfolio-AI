@@ -70,26 +70,29 @@ def _lead_token(name: str) -> str:
 
 
 def _fetch_queue_stats(client: Any) -> dict[str, int]:
-    rows = (
-        client.supabase.table("ai_task_queue")
-        .select("status")
-        .eq("analysis_type", ANALYSIS_TYPE)
-        .execute()
-        .data
-        or []
+    from supabase_pagination import fetch_all_rows
+
+    rows = fetch_all_rows(
+        client,
+        "ai_task_queue",
+        "status",
+        filters=[("analysis_type", "eq", ANALYSIS_TYPE)],
+        order="id",
     )
     return dict(Counter(str(r.get("status") or "unknown") for r in rows))
 
 
 def _fetch_llm_cache(client: Any) -> list[CacheRow]:
-    rows = (
-        client.supabase.table("og_asset_ticker_map")
-        .select("canonical_description,ticker,confidence,asset_type,resolved_at")
-        .eq("source", "llm")
-        .order("resolved_at", desc=True)
-        .execute()
-        .data
-        or []
+    from supabase_pagination import fetch_all_rows
+
+    rows = fetch_all_rows(
+        client,
+        "og_asset_ticker_map",
+        "canonical_description,ticker,confidence,asset_type,resolved_at",
+        filters=[("source", "eq", "llm")],
+        order="resolved_at",
+        order_desc=True,
+        order_secondary="canonical_description",
     )
     out: list[CacheRow] = []
     for row in rows:

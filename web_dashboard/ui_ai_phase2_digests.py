@@ -25,17 +25,24 @@ def build_signals_overview_digest(supabase_client: Any, top_n: int = 12) -> dict
 
     latest_by_ticker: dict[str, dict[str, Any]] = {}
     if tickers:
-        result = (
-            supabase_client.supabase.table("signal_analysis")
-            .select("*")
-            .in_("ticker", tickers)
-            .order("analysis_date", desc=True)
-            .execute()
-        )
-        for row in result.data or []:
-            t = str(row.get("ticker") or "").strip().upper()
-            if t and t not in latest_by_ticker:
-                latest_by_ticker[t] = row
+        from supabase_pagination import fetch_all_rows
+
+        for i in range(0, len(tickers), 100):
+            batch = tickers[i : i + 100]
+            rows = fetch_all_rows(
+                supabase_client,
+                "signal_analysis",
+                "*",
+                order="analysis_date",
+                order_desc=True,
+                order_secondary="id",
+                order_secondary_desc=True,
+                apply_query=lambda q, b=batch: q.in_("ticker", b),
+            )
+            for row in rows:
+                t = str(row.get("ticker") or "").strip().upper()
+                if t and t not in latest_by_ticker:
+                    latest_by_ticker[t] = row
 
     signals: list[dict[str, Any]] = []
     for ticker in tickers:

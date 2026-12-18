@@ -59,14 +59,15 @@ def _load_transactions(source: str) -> list[dict[str, Any]]:
 def _load_cache_rows() -> list[dict[str, Any]]:
     try:
         from supabase_client import SupabaseClient
+        from supabase_pagination import fetch_all_rows
 
         client = SupabaseClient(use_service_role=True)
-        result = (
-            client.supabase.table("og_asset_ticker_map")
-            .select("canonical_description, ticker, source, confidence, asset_type")
-            .execute()
+        return fetch_all_rows(
+            client,
+            "og_asset_ticker_map",
+            "canonical_description, ticker, source, confidence, asset_type",
+            order="canonical_description",
         )
-        return result.data or []
     except Exception as exc:
         logger.warning("Could not load og_asset_ticker_map cache: %s", exc)
         return []

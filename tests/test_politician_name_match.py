@@ -79,6 +79,12 @@ class _FakeTable:
         self._limit = n
         return self
 
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def range(self, *_args, **_kwargs):
+        return self
+
     def insert(self, _payload):
         self._parent.insert_called = True
         raise AssertionError("lookup_politician_metadata must never create politician rows")

@@ -164,7 +164,7 @@ class TestSignalAnalysisRecencyAndPrefetchReuse:
             }
         ]
         sig_table = MagicMock()
-        sig_table.select.return_value.in_.return_value.gte.return_value.order.return_value.execute.return_value = MagicMock(
+        sig_table.select.return_value.gte.return_value.in_.return_value.order.return_value.order.return_value.range.return_value.execute.return_value = MagicMock(
             data=sig_rows
         )
         sec_table = MagicMock()
@@ -203,8 +203,8 @@ class TestSignalAnalysisRecencyAndPrefetchReuse:
         assert "NVDA" in signals_out
         assert watchlist_out == watchlist
         # Confirm .gte("analysis_date", ...) was invoked on signal_analysis
-        sig_table.select.return_value.in_.return_value.gte.assert_called_once()
-        gte_args = sig_table.select.return_value.in_.return_value.gte.call_args[0]
+        sig_table.select.return_value.gte.assert_called_once()
+        gte_args = sig_table.select.return_value.gte.call_args[0]
         assert gte_args[0] == "analysis_date"
 
     def test_signal_fallback_reuses_prefetched_data_without_requerying_signals(self) -> None:

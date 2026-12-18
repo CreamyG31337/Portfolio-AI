@@ -677,14 +677,20 @@ def _fetch_congress_trades(ticker_upper: str, supabase_client, postgres_client) 
         return result
 
     try:
-        congress_result = supabase_client.supabase.table("congress_trades_enriched")\
-            .select("*")\
-            .eq("ticker", ticker_upper)\
-            .order("transaction_date", desc=True)\
-            .execute()
+        from supabase_pagination import fetch_all_rows
 
-        if congress_result.data:
-            trades = congress_result.data
+        trades = fetch_all_rows(
+            supabase_client,
+            "congress_trades_enriched",
+            "*",
+            filters=[("ticker", "eq", ticker_upper)],
+            order="transaction_date",
+            order_desc=True,
+            order_secondary="id",
+            order_secondary_desc=True,
+        )
+
+        if trades:
             analysis_map = {}
             if postgres_client:
                 trade_ids = [trade.get("id") for trade in trades if trade.get("id") is not None]
@@ -1029,17 +1035,26 @@ def get_ticker_price_history(
     # Try portfolio_positions first (only when allowed — matches "from first buy" behavior)
     if supabase_client and try_portfolio:
         try:
-            pos_query = supabase_client.supabase.table("portfolio_positions")\
-                .select("date, price")\
-                .eq("ticker", ticker_upper)\
-                .gte("date", start_date.isoformat())
+            from supabase_pagination import fetch_all_rows
+
+            filters = [
+                ("ticker", "eq", ticker_upper),
+                ("date", "gte", start_date.isoformat()),
+            ]
             if fund_filter:
-                pos_query = pos_query.eq("fund", fund_filter)
-            pos_result = pos_query.order("date").execute()
+                filters.append(("fund", "eq", fund_filter))
+            pos_rows = fetch_all_rows(
+                supabase_client,
+                "portfolio_positions",
+                "date, price",
+                filters=filters,
+                order="date",
+                order_secondary="id",
+            )
             
-            if pos_result.data and len(pos_result.data) >= 10:
+            if pos_rows and len(pos_rows) >= 10:
                 # We have enough data from portfolio_positions
-                df = pd.DataFrame(pos_result.data)
+                df = pd.DataFrame(pos_rows)
                 df['date'] = pd.to_datetime(df['date'])
                 df = df.sort_values('date')
                 

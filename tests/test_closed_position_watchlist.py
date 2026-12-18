@@ -18,6 +18,12 @@ class _Query:
         self._filters.append((col, val))
         return self
 
+    def order(self, *_args: Any, **_kwargs: Any) -> "_Query":
+        return self
+
+    def range(self, *_args: Any, **_kwargs: Any) -> "_Query":
+        return self
+
     def execute(self) -> Any:
         data = [r for r in self._rows if all(r.get(c) == v for c, v in self._filters)]
         return type("R", (), {"data": data})()

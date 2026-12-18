@@ -153,6 +153,9 @@ class _PortfolioHistoryClient:
     def order(self, *args, **kwargs):
         return self
 
+    def range(self, *args, **kwargs):
+        return self
+
     def execute(self):
         return SimpleNamespace(data=list(self._rows))
 

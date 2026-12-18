@@ -130,7 +130,7 @@ def test_legacy_sum_shares_before_ex() -> None:
         {"shares": 40},
     ]
     (
-        client.supabase.table.return_value.select.return_value.eq.return_value.eq.return_value.lt.return_value.order.return_value.execute
+        client.supabase.table.return_value.select.return_value.eq.return_value.eq.return_value.lt.return_value.order.return_value.order.return_value.range.return_value.execute
     ).return_value = execute_result
 
     out = legacy_sum_shares_before_ex("F", "T", date(2024, 5, 1), client)

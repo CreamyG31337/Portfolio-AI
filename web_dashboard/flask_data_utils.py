@@ -858,21 +858,27 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
         # OPTIMIZATION: Try fetching pre-aggregated metrics first
         # This reduces data transfer from ~50k rows (positions) to ~1k rows (daily summaries)
         try:
-            metrics_query = client.supabase.table("performance_metrics").select(
-                "date, total_value, cost_basis, unrealized_pnl, fund"
-            )
-            
+            from supabase_pagination import fetch_all_rows
+
+            filters = []
             if fund and fund.lower() != 'all':
-                metrics_query = metrics_query.eq("fund", fund)
+                filters.append(("fund", "eq", fund))
 
             if cutoff_date:
-                metrics_query = metrics_query.gte("date", cutoff_date.strftime('%Y-%m-%d'))
+                filters.append(("date", "gte", cutoff_date.strftime('%Y-%m-%d')))
 
-            metrics_result = metrics_query.order("date").execute()
+            metrics_rows = fetch_all_rows(
+                client,
+                "performance_metrics",
+                "date, total_value, cost_basis, unrealized_pnl, fund",
+                filters=filters or None,
+                order="date",
+                order_secondary="id",
+            )
             
-            if metrics_result.data:
+            if metrics_rows:
                 # Sanity check: verify metrics aren't too sparse
-                metrics_df = pd.DataFrame(metrics_result.data)
+                metrics_df = pd.DataFrame(metrics_rows)
                 metric_dates_ts = pd.to_datetime(metrics_df['date'])
                 # Measure coverage from where the fund's history actually starts, not from
                 # the first metrics row: a fund whose metrics job only began today has one

@@ -618,11 +618,17 @@ class SupabaseClient:
     def get_current_positions(self, fund: Optional[str] = None) -> List[Dict]:
         """Get current positions (wrapper for latest_positions table)"""
         try:
-            query = self.supabase.table("latest_positions").select("*")
-            if fund:
-                query = query.eq("fund", fund)
-            result = query.execute()
-            return result.data
+            from supabase_pagination import fetch_all_rows
+
+            filters = [("fund", "eq", fund)] if fund else None
+            return fetch_all_rows(
+                self,
+                "latest_positions",
+                "*",
+                filters=filters,
+                order="fund",
+                order_secondary="ticker",
+            )
         except Exception as e:
             logger.error(f"❌ Error getting current positions: {e}")
             return []
@@ -676,8 +682,10 @@ class SupabaseClient:
     def get_available_funds(self) -> List[str]:
         """Get list of all available funds"""
         try:
-            result = self.supabase.table("portfolio_positions").select("fund").execute()
-            funds = list(set(row["fund"] for row in result.data))
+            from supabase_pagination import fetch_all_rows
+
+            rows = fetch_all_rows(self, "portfolio_positions", "fund", order="id")
+            funds = list(set(row["fund"] for row in rows))
             return sorted(funds)
         except Exception as e:
             logger.error(f"❌ Error getting available funds: {e}")
@@ -726,21 +734,29 @@ class SupabaseClient:
     def get_daily_performance_data(self, days: int = 30, fund: Optional[str] = None) -> List[Dict]:
         """Get daily performance data for charting, optionally filtered by fund"""
         try:
+            from supabase_pagination import fetch_all_rows
+
             # Get performance metrics data
-            query = self.supabase.table("performance_metrics").select(
-                "date, total_value, cost_basis, unrealized_pnl, performance_pct, fund"
-            ).gte("date", (datetime.now() - pd.Timedelta(days=days)).isoformat()).order("date")
-            
+            filters = [
+                ("date", "gte", (datetime.now() - pd.Timedelta(days=days)).isoformat()),
+            ]
             if fund:
-                query = query.eq("fund", fund)
+                filters.append(("fund", "eq", fund))
+
+            rows = fetch_all_rows(
+                self,
+                "performance_metrics",
+                "date, total_value, cost_basis, unrealized_pnl, performance_pct, fund",
+                filters=filters,
+                order="date",
+                order_secondary="id",
+            )
             
-            result = query.execute()
-            
-            if not result.data:
+            if not rows:
                 return []
             
             # Process performance metrics data - return as DataFrame-like structure
-            df = pd.DataFrame(result.data)
+            df = pd.DataFrame(rows)
             df["date"] = pd.to_datetime(df["date"])
             df["performance_index"] = df["performance_pct"] + 100
             
@@ -822,15 +838,21 @@ class SupabaseClient:
             if end_date.tzinfo is None:
                 end_date = end_date.replace(tzinfo=timezone.utc)
             
-            query = self.supabase.table("exchange_rates").select("timestamp, rate").eq(
-                "from_currency", from_currency
-            ).eq("to_currency", to_currency).gte(
-                "timestamp", start_date.isoformat()
-            ).lte("timestamp", end_date.isoformat()).order("timestamp")
-            
-            result = query.execute()
-            
-            return result.data if result.data else []
+            from supabase_pagination import fetch_all_rows
+
+            return fetch_all_rows(
+                self,
+                "exchange_rates",
+                "timestamp, rate",
+                filters=[
+                    ("from_currency", "eq", from_currency),
+                    ("to_currency", "eq", to_currency),
+                    ("timestamp", "gte", start_date.isoformat()),
+                    ("timestamp", "lte", end_date.isoformat()),
+                ],
+                order="timestamp",
+                order_secondary="id",
+            )
             
         except Exception as e:
             logger.error(f"❌ Error getting exchange rates: {e}")
@@ -975,19 +997,24 @@ class SupabaseClient:
             if end_date.tzinfo is None:
                 end_date = end_date.replace(tzinfo=timezone.utc)
             
-            query = self.supabase.table("benchmark_data").select(
-                "date, open, high, low, close, volume"
-            ).eq("ticker", ticker).gte(
-                "date", start_date.date().isoformat()
-            ).lte(
-                "date", end_date.date().isoformat()
-            ).order("date")
+            from supabase_pagination import fetch_all_rows
+
+            rows = fetch_all_rows(
+                self,
+                "benchmark_data",
+                "date, open, high, low, close, volume",
+                filters=[
+                    ("ticker", "eq", ticker),
+                    ("date", "gte", start_date.date().isoformat()),
+                    ("date", "lte", end_date.date().isoformat()),
+                ],
+                order="date",
+                order_secondary="id",
+            )
             
-            result = query.execute()
-            
-            if result.data and len(result.data) > 0:
-                logger.debug(f"Cache hit: {len(result.data)} rows for {ticker}")
-                return result.data
+            if rows:
+                logger.debug(f"Cache hit: {len(rows)} rows for {ticker}")
+                return rows
             else:
                 logger.debug(f"Cache miss: No data for {ticker} in date range")
                 return None

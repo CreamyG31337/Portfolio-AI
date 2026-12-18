@@ -275,10 +275,14 @@ def _get_all_politicians(client: SupabaseClient) -> List[Dict[str, Any]]:
     except TypeError:
         cached = None
 
-    result = client.supabase.table('politicians')\
-        .select('id, name, party, state, chamber')\
-        .execute()
-    rows = list(result.data or [])
+    from supabase_pagination import fetch_all_rows
+
+    rows = fetch_all_rows(
+        client,
+        'politicians',
+        'id, name, party, state, chamber',
+        order='id',
+    )
     try:
         _POLITICIANS_CACHE[client] = rows
     except TypeError:

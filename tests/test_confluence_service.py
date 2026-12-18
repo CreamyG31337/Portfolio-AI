@@ -222,6 +222,9 @@ def test_congress_purchase_tickers_uses_disclosure_date_and_skips_executive():
         def in_(self, *_a):
             return self
 
+        def range(self, *_a):
+            return self
+
         def execute(self):
             return types.SimpleNamespace(data=self._rows)
 

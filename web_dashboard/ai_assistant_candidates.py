@@ -200,20 +200,25 @@ def build_signal_fallback_candidates(
             datetime.now(timezone.utc) - timedelta(days=max(1, signal_lookback_days))
         ).date().isoformat()
         try:
+            from supabase_pagination import fetch_all_rows
+
             for i in range(0, len(tickers), 100):
                 batch = tickers[i : i + 100]
-                rows = (
-                    supabase.supabase.table("signal_analysis")
-                    .select(
+                rows = fetch_all_rows(
+                    supabase,
+                    "signal_analysis",
+                    (
                         "ticker, analysis_date, overall_signal, confidence_score, "
                         "fear_risk_signal, structure_signal"
-                    )
-                    .in_("ticker", batch)
-                    .gte("analysis_date", cutoff_date)
-                    .order("analysis_date", desc=True)
-                    .execute()
+                    ),
+                    filters=[("analysis_date", "gte", cutoff_date)],
+                    order="analysis_date",
+                    order_desc=True,
+                    order_secondary="id",
+                    order_secondary_desc=True,
+                    apply_query=lambda q, b=batch: q.in_("ticker", b),
                 )
-                for row in rows.data or []:
+                for row in rows:
                     t = str(row.get("ticker") or "").upper()
                     if t and t not in latest_by_ticker:
                         latest_by_ticker[t] = row

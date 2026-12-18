@@ -126,25 +126,29 @@ def build_action_queue_items(
     latest_by_ticker: dict[str, dict[str, Any]] = {}
     cutoff_date = (datetime.now(timezone.utc) - timedelta(days=max(1, signal_lookback_days))).date().isoformat()
     try:
+        from supabase_pagination import fetch_all_rows
+
         batch_size = 100
         for i in range(0, len(tickers), batch_size):
             batch = tickers[i : i + batch_size]
-            rows = (
-                supabase_client.supabase.table("signal_analysis")
-                .select(
+            rows = fetch_all_rows(
+                supabase_client,
+                "signal_analysis",
+                (
                     "ticker, analysis_date, structure_signal, timing_signal, "
                     "fear_risk_signal, overall_signal, confidence_score, explanation"
-                )
-                .in_("ticker", batch)
-                .gte("analysis_date", cutoff_date)
-                .order("analysis_date", desc=True)
-                .execute()
+                ),
+                filters=[("analysis_date", "gte", cutoff_date)],
+                order="analysis_date",
+                order_desc=True,
+                order_secondary="id",
+                order_secondary_desc=True,
+                apply_query=lambda q, b=batch: q.in_("ticker", b),
             )
-            if rows.data:
-                for row in rows.data:
-                    row_ticker = row.get("ticker")
-                    if row_ticker and row_ticker not in latest_by_ticker:
-                        latest_by_ticker[row_ticker] = row
+            for row in rows:
+                row_ticker = row.get("ticker")
+                if row_ticker and row_ticker not in latest_by_ticker:
+                    latest_by_ticker[row_ticker] = row
     except Exception as e:
         logger.warning("[action_queue] Error fetching signal_analysis: %s", e)
 

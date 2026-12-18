@@ -284,12 +284,16 @@ def remove_closed_position_from_watchlist(admin_client, fund: str, ticker: str) 
     Returns the funds whose watchlist row was deactivated.
     """
     try:
+        from supabase_pagination import fetch_all_rows
         from watchlist_access import WATCHLIST_V2_TABLE, set_watchlist_active
 
-        rows = admin_client.supabase.table("trade_log") \
-            .select("fund, shares, reason, action") \
-            .eq("ticker", ticker) \
-            .execute().data or []
+        rows = fetch_all_rows(
+            admin_client,
+            "trade_log",
+            "fund, shares, reason, action",
+            filters=[("ticker", "eq", ticker)],
+            order="id",
+        )
         net_by_fund: dict[str, float] = {}
         for f in {r.get('fund') for r in rows if r.get('fund')}:
             net_by_fund[f] = _net_shares_from_trades([r for r in rows if r.get('fund') == f])
@@ -379,26 +383,31 @@ def calculate_fifo_pnl(fund: str, ticker: str, sell_shares: float, sell_price: f
 
         if existing_trades is None:
             # Fetch existing trades - try to get action column if available
+            from supabase_pagination import fetch_all_rows
+
             client = get_supabase_client()
+            trade_filters = [("fund", "eq", fund), ("ticker", "eq", ticker)]
             # First try with action column
             try:
-                result = client.supabase.table("trade_log") \
-                    .select("shares, price, reason, action") \
-                    .eq("fund", fund) \
-                    .eq("ticker", ticker) \
-                    .order("date") \
-                    .execute()
-                existing_trades = result.data or []
+                existing_trades = fetch_all_rows(
+                    client,
+                    "trade_log",
+                    "shares, price, reason, action",
+                    filters=trade_filters,
+                    order="date",
+                    order_secondary="id",
+                )
                 has_action_column = True
             except Exception:
                 # Fallback if action column doesn't exist
-                result = client.supabase.table("trade_log") \
-                    .select("shares, price, reason") \
-                    .eq("fund", fund) \
-                    .eq("ticker", ticker) \
-                    .order("date") \
-                    .execute()
-                existing_trades = result.data or []
+                existing_trades = fetch_all_rows(
+                    client,
+                    "trade_log",
+                    "shares, price, reason",
+                    filters=trade_filters,
+                    order="date",
+                    order_secondary="id",
+                )
                 has_action_column = False
         else:
             # Check if provided trades have action column

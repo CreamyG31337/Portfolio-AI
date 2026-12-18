@@ -175,22 +175,29 @@ def _fetch_congress_purchase_tickers(
     ticker_list = sorted(tickers)
     found: set[str] = set()
     try:
+        from supabase_pagination import fetch_all_rows
+
         # Scope the ticker filter to the DB instead of scanning every congressional
         # purchase market-wide; batch to stay well under Supabase IN-list limits.
         for i in range(0, len(ticker_list), 100):
             batch = ticker_list[i : i + 100]
-            res = (
-                supabase_client.supabase.table("congress_trades_enriched")
-                .select("ticker,disclosure_date,chamber")
-                .eq("type", "Purchase")
-                .neq("quality_status", "garbage")
-                .neq("chamber", "Executive")
-                .gte("disclosure_date", cutoff)
-                .order("disclosure_date", desc=True)
-                .in_("ticker", batch)
-                .execute()
+            rows = fetch_all_rows(
+                supabase_client,
+                "congress_trades_enriched",
+                "ticker,disclosure_date,chamber",
+                filters=[
+                    ("type", "eq", "Purchase"),
+                    ("quality_status", "neq", "garbage"),
+                    ("chamber", "neq", "Executive"),
+                    ("disclosure_date", "gte", cutoff),
+                ],
+                order="disclosure_date",
+                order_desc=True,
+                order_secondary="id",
+                order_secondary_desc=True,
+                apply_query=lambda q, b=batch: q.in_("ticker", b),
             )
-            for row in res.data or []:
+            for row in rows:
                 if str(row.get("chamber") or "").strip().lower() == "executive":
                     continue
                 t = str(row.get("ticker") or "").upper()
