@@ -22,7 +22,8 @@ from dotenv import load_dotenv
 from scheduler.jobs_executive import (  # noqa: E402
     TRUMP_BIOGUIDE_ID,
     TRUMP_OPEN_CABINET_URL,
-    fetch_open_cabinet_transactions,
+    build_filing_date_map,
+    fetch_open_cabinet_payload,
     process_executive_transactions,
 )
 
@@ -63,13 +64,15 @@ def main() -> None:
     party = politician_row.data[0].get("party")
     state = politician_row.data[0].get("state")
 
-    transactions = fetch_open_cabinet_transactions(args.source)
+    payload = fetch_open_cabinet_payload(args.source)
+    transactions = payload.get("transactions") or []
     stats = process_executive_transactions(
         client,
         transactions,
         politician_id=politician_id,
         party=party,
         state=state,
+        filing_dates=build_filing_date_map(payload),
         use_yfinance=args.use_yfinance,
         dry_run=args.dry_run,
     )

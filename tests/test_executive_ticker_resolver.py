@@ -246,6 +246,8 @@ def test_process_executive_transactions_dry_run(monkeypatch: pytest.MonkeyPatch)
     with FIXTURE_PATH.open(encoding="utf-8") as handle:
         payload = json.load(handle)
     transactions = payload["transactions"]
+    for txn in transactions:
+        txn["sourceUrl"] = "https://oge.example/278t.pdf"
 
     mock_client = MagicMock()
     mock_client.supabase.table.return_value.select.return_value.execute.return_value.data = []
@@ -256,6 +258,7 @@ def test_process_executive_transactions_dry_run(monkeypatch: pytest.MonkeyPatch)
         politician_id=999,
         party="Republican",
         state="US",
+        filing_dates={"https://oge.example/278t.pdf": "2026-05-14"},
         dry_run=True,
     )
 
@@ -270,8 +273,8 @@ def test_fetch_executive_trades_job_success(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(
         jobs_executive,
-        "fetch_open_cabinet_transactions",
-        lambda url=None: [
+        "fetch_open_cabinet_payload",
+        lambda url=None: {"transactions": [
             {
                 "description": "BANK OF AMERICA CORPORATION - BAC",
                 "ticker": "BAC",
@@ -279,7 +282,7 @@ def test_fetch_executive_trades_job_success(monkeypatch: pytest.MonkeyPatch) -> 
                 "date": "2026-03-18",
                 "amount": "$1",
             }
-        ],
+        ]},
     )
     monkeypatch.setattr(
         jobs_executive,
@@ -581,6 +584,8 @@ def test_process_executive_transactions_batches_upserts(
 
     # Pretend AAR resolves via open_cabinet once we force a ticker.
     transactions[1]["ticker"] = "AIR"
+    for txn in transactions:
+        txn["sourceUrl"] = "https://oge.example/278t.pdf"
 
     stats = process_executive_transactions(
         client,
@@ -588,6 +593,7 @@ def test_process_executive_transactions_batches_upserts(
         politician_id=999,
         party="Republican",
         state="US",
+        filing_dates={"https://oge.example/278t.pdf": "2026-05-14"},
         dry_run=False,
     )
 
@@ -634,7 +640,8 @@ def test_fetch_executive_trades_job_finalizes_with_funds_processed() -> None:
     ) as mark_failed, patch(
         "scheduler.jobs_executive.log_job_execution"
     ), patch(
-        "scheduler.jobs_executive.fetch_open_cabinet_transactions", return_value=[]
+        "scheduler.jobs_executive.fetch_open_cabinet_payload",
+        return_value={"transactions": [], "sourceFilings": []},
     ), patch(
         "scheduler.jobs_executive.process_executive_transactions",
         return_value={
@@ -660,3 +667,43 @@ def test_fetch_executive_trades_job_finalizes_with_funds_processed() -> None:
     assert args[3] == []
     assert "duration_ms" in kwargs
     assert "message" in kwargs
+
+
+def test_disclosure_date_is_filing_posted_date_not_trade_date() -> None:
+    """Regression: executive rows used the trade date as disclosure_date,
+    making OGE filings look public 2-18 months before they were posted."""
+    from scheduler.jobs_executive import build_filing_date_map
+
+    payload = {
+        "sourceFilings": [
+            {"date": "2025-08-12", "url": "u-278t"},
+            {"date": "2026-04-25T04:20:35", "url": "u-time"},
+            {"date": "", "url": "u-bad"},
+        ]
+    }
+    assert build_filing_date_map(payload) == {"u-278t": "2025-08-12", "u-time": "2026-04-25"}
+
+    client = MagicMock()
+    client.supabase.table.return_value.select.return_value.execute.return_value.data = []
+    captured: dict = {}
+
+    def fake_batches(_client, *, table, rows, on_conflict):
+        captured[table] = rows
+        return len(rows)
+
+    base = {"description": "BANK OF AMERICA CORPORATION - BAC", "ticker": "BAC",
+            "type": "Purchase", "date": "2025-03-18", "amount": "$1,001 - $15,000"}
+    txns = [
+        dict(base, sourceUrl="u-278t"),
+        dict(base, date="2025-03-19", sourceUrl="u-missing"),
+    ]
+    with patch("scheduler.jobs_executive._upsert_batches", side_effect=fake_batches):
+        stats = process_executive_transactions(
+            client, txns, politician_id=1, party="R", state="US",
+            filing_dates=build_filing_date_map(payload),
+        )
+    assert stats["inserted"] == 1
+    assert stats["no_filing_date"] == 1
+    (row,) = captured["congress_trades"]
+    assert row["transaction_date"] == "2025-03-18"
+    assert row["disclosure_date"] == "2025-08-12"

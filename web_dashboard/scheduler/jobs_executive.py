@@ -60,6 +60,24 @@ def fetch_open_cabinet_transactions(url: str = TRUMP_OPEN_CABINET_URL) -> list[d
     return transactions
 
 
+def build_filing_date_map(payload: dict[str, Any]) -> dict[str, str]:
+    """Map each OGE filing URL to the date OGE posted it (YYYY-MM-DD).
+
+    A transaction only became public when its filing was posted, which is
+    weeks after the trade for 278-T reports and up to ~18 months after for
+    trades that first appear on an annual 278e.
+    """
+    filing_dates: dict[str, str] = {}
+    for filing in payload.get("sourceFilings") or []:
+        if not isinstance(filing, dict):
+            continue
+        url = filing.get("url")
+        posted = str(filing.get("date") or "")[:10]
+        if url and len(posted) == 10:
+            filing_dates[url] = posted
+    return filing_dates
+
+
 def get_executive_politician_id(supabase_client: Any, bioguide_id: str = TRUMP_BIOGUIDE_ID) -> Optional[int]:
     """Look up executive politician ID by bioguide_id."""
     result = (
@@ -173,10 +191,17 @@ def process_executive_transactions(
     politician_id: int,
     party: Optional[str],
     state: Optional[str],
+    filing_dates: Dict[str, str],
     use_yfinance: bool = False,
     dry_run: bool = False,
 ) -> Dict[str, int]:
-    """Resolve tickers and insert executive trades (batched upserts)."""
+    """Resolve tickers and insert executive trades (batched upserts).
+
+    ``filing_dates`` maps a transaction's ``sourceUrl`` to the date OGE posted
+    that filing; it becomes ``disclosure_date``. A transaction whose filing
+    date is unknown is skipped rather than given its trade date, which would
+    make it look public on the day it was traded.
+    """
     from executive_ticker_resolver import classify_oge_asset_type, resolve_executive_asset
 
     cache = load_og_asset_cache(supabase_client)
@@ -185,6 +210,7 @@ def process_executive_transactions(
         "inserted": 0,
         "skipped_bond": 0,
         "unresolved": 0,
+        "no_filing_date": 0,
         "duplicates": 0,
         "errors": 0,
         "cache_upserts": 0,
@@ -219,6 +245,11 @@ def process_executive_transactions(
             stats["unresolved"] += 1
             continue
 
+        disclosure_date = filing_dates.get(str(txn.get("sourceUrl") or ""))
+        if not disclosure_date:
+            stats["no_filing_date"] += 1
+            continue
+
         # Prefer OGE product classification over stale cache labels.
         asset_type = classify_oge_asset_type(description)
         if asset_type == "Stock" and resolution.asset_type not in (None, "", "Stock"):
@@ -236,16 +267,24 @@ def process_executive_transactions(
             "state": state,
             "owner": owner,
             "transaction_date": trade_date,
-            "disclosure_date": trade_date,
+            "disclosure_date": disclosure_date,
             "type": trade_type,
             "amount": amount,
             "asset_type": asset_type,
             "asset_description": description,
-            "notes": f"Source: Open Cabinet OGE 278-T; instrument: {asset_type}",
+            "notes": (
+                "Source: Open Cabinet OGE "
+                f"{'278e annual' if txn.get('sourceKind') == 'annual-278e' else '278-T'}; "
+                f"instrument: {asset_type}"
+            ),
         }
         key = _trade_conflict_key(trade_record)
         if key in trade_by_key:
             stats["duplicates"] += 1
+            # Same key reported twice: it was public from the earlier filing.
+            earlier = trade_by_key[key]["disclosure_date"]
+            if earlier and earlier < disclosure_date:
+                trade_record["disclosure_date"] = earlier
         trade_by_key[key] = trade_record
         resolved += 1
 
@@ -334,13 +373,17 @@ def fetch_executive_trades_job() -> None:
         party = politician_row.data[0].get("party")
         state = politician_row.data[0].get("state")
 
-        transactions = fetch_open_cabinet_transactions()
+        payload = fetch_open_cabinet_payload()
+        transactions = payload.get("transactions") or []
+        if not isinstance(transactions, list):
+            raise ValueError("Expected transactions list in Open Cabinet payload")
         stats = process_executive_transactions(
             supabase_client,
             transactions,
             politician_id=politician_id,
             party=party,
             state=state,
+            filing_dates=build_filing_date_map(payload),
             use_yfinance=False,
         )
 
@@ -348,6 +391,7 @@ def fetch_executive_trades_job() -> None:
         message = (
             f"Executive trades: inserted={stats['inserted']}, "
             f"skipped_bond={stats['skipped_bond']}, unresolved={stats['unresolved']}, "
+            f"no_filing_date={stats.get('no_filing_date', 0)}, "
             f"duplicates={stats['duplicates']}, cache_upserts={stats.get('cache_upserts', 0)}, "
             f"errors={stats['errors']}"
         )
