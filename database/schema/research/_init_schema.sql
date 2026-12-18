@@ -52,6 +52,8 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i tables/grok_x_briefs.sql
 \i tables/grok_x_skips.sql
 \i tables/grok_thesis_reviews.sql
+\i tables/wsb_daily_sentiment.sql
+\i tables/apewisdom_daily_mentions.sql
 
 -- FUNCTIONS
 \i functions/array_to_halfvec.sql

@@ -373,6 +373,26 @@ AVAILABLE_JOBS: Dict[str, Dict[str, Any]] = {
         'enabled_by_default': True,
         'icon': '💬'
     },
+    'wsb_sentiment_fetch': {
+        'name': 'WSB Daily Sentiment (Tradestie)',
+        'description': 'Fetch daily top-50 r/WallStreetBets ticker sentiment from Tradestie (last 7 days, weekdays only)',
+        'default_interval_minutes': 1440,
+        'enabled_by_default': True,
+        'icon': '💬',
+        'cron_triggers': [
+            {'day_of_week': 'mon-sat', 'hour': 6, 'minute': 30, 'timezone': 'America/New_York'},
+        ],
+    },
+    'apewisdom_snapshot': {
+        'name': 'ApeWisdom Stock Mentions',
+        'description': 'Daily post-close snapshot of stock-subreddit mention counts from ApeWisdom (all-stocks)',
+        'default_interval_minutes': 1440,
+        'enabled_by_default': True,
+        'icon': '🦍',
+        'cron_triggers': [
+            {'day_of_week': 'mon-fri', 'hour': 16, 'minute': 15, 'timezone': 'America/New_York'},
+        ],
+    },
     'signal_scan': {
         'name': '📊 Technical Signal Scan',
         'description': 'Calculate technical signals (trend, timing, fear/risk) for watchlist tickers',
@@ -870,6 +890,8 @@ from scheduler.jobs_social import (
     cleanup_social_metrics_job,
     social_sentiment_ai_job
 )
+from scheduler.jobs_wsb_sentiment import wsb_sentiment_fetch_job
+from scheduler.jobs_apewisdom import apewisdom_snapshot_job
 
 # Import congress jobs
 from scheduler.jobs_congress import (
@@ -977,6 +999,8 @@ __all__ = [
     'fetch_social_sentiment_job',
     'cleanup_social_metrics_job',
     'social_sentiment_ai_job',
+    'wsb_sentiment_fetch_job',
+    'apewisdom_snapshot_job',
     # Congress jobs
     'fetch_congress_trades_job',
     'analyze_congress_trades_job',
@@ -1998,6 +2022,52 @@ def register_default_jobs(scheduler) -> None:
             coalesce=True
         )
         logger.info("Registered job: social_sentiment_fetch (every 60 minutes - 1 hour)")
+
+    if AVAILABLE_JOBS.get('wsb_sentiment_fetch', {}).get('enabled_by_default', True):
+        wsb_cfg = AVAILABLE_JOBS['wsb_sentiment_fetch']
+        wsb_triggers = wsb_cfg.get(
+            'cron_triggers',
+            [{'day_of_week': 'mon-sat', 'hour': 6, 'minute': 30, 'timezone': 'America/New_York'}],
+        )
+        wsb_trigger = wsb_triggers[0]
+        scheduler.add_job(
+            wsb_sentiment_fetch_job,
+            trigger=CronTrigger(
+                day_of_week=wsb_trigger.get('day_of_week', 'mon-sat'),
+                hour=wsb_trigger.get('hour', 6),
+                minute=wsb_trigger.get('minute', 30),
+                timezone=wsb_trigger.get('timezone', 'America/New_York'),
+            ),
+            id='wsb_sentiment_fetch',
+            name=f"{get_job_icon('wsb_sentiment_fetch')} WSB Daily Sentiment (Tradestie)",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        logger.info("Registered job: wsb_sentiment_fetch (Mon-Sat 06:30 ET)")
+
+    if AVAILABLE_JOBS.get('apewisdom_snapshot', {}).get('enabled_by_default', True):
+        aw_cfg = AVAILABLE_JOBS['apewisdom_snapshot']
+        aw_triggers = aw_cfg.get(
+            'cron_triggers',
+            [{'day_of_week': 'mon-fri', 'hour': 16, 'minute': 15, 'timezone': 'America/New_York'}],
+        )
+        aw_trigger = aw_triggers[0]
+        scheduler.add_job(
+            apewisdom_snapshot_job,
+            trigger=CronTrigger(
+                day_of_week=aw_trigger.get('day_of_week', 'mon-fri'),
+                hour=aw_trigger.get('hour', 16),
+                minute=aw_trigger.get('minute', 15),
+                timezone=aw_trigger.get('timezone', 'America/New_York'),
+            ),
+            id='apewisdom_snapshot',
+            name=f"{get_job_icon('apewisdom_snapshot')} ApeWisdom Stock Mentions",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        logger.info("Registered job: apewisdom_snapshot (Mon-Fri 16:15 ET)")
     
     # Signal scan job - weekday pre-market + mid-morning (Pacific time)
     if AVAILABLE_JOBS['signal_scan']['enabled_by_default']:
