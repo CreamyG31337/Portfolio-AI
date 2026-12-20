@@ -18,6 +18,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "yt"
 
 # sys.path is set up by tests/conftest.py, which deliberately pins the repo root
 # ahead of web_dashboard — do not re-insert them here.
+from model_registry import PRIMARY_MODEL_DEFAULT  # noqa: E402
 from yt_captions import (  # noqa: E402
     CaptionFetchError,
     CaptionResult,
@@ -749,7 +750,7 @@ def test_short_transcript_still_routes_to_glm(monkeypatch: pytest.MonkeyPatch) -
         content="x" * 100,
         summarize_fn=fake_summarize,
     )
-    assert seen["model"] == "glm-5.3"
+    assert seen["model"] == PRIMARY_MODEL_DEFAULT
 
 
 def test_long_transcript_routes_to_glm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -770,7 +771,7 @@ def test_long_transcript_routes_to_glm(monkeypatch: pytest.MonkeyPatch) -> None:
         content="x" * 16_001,
         summarize_fn=fake_summarize,
     )
-    assert seen["model"] == "glm-5.3"
+    assert seen["model"] == PRIMARY_MODEL_DEFAULT
 
 
 def test_long_duration_routes_to_glm_even_if_body_short(
@@ -794,7 +795,7 @@ def test_long_duration_routes_to_glm_even_if_body_short(
         duration_s=21 * 60,
         summarize_fn=fake_summarize,
     )
-    assert seen["model"] == "glm-5.3"
+    assert seen["model"] == PRIMARY_MODEL_DEFAULT
 
 
 def test_webai_never_auto_selected_for_long_transcript(
@@ -819,7 +820,7 @@ def test_webai_never_auto_selected_for_long_transcript(
         content="x" * 16_001,
         summarize_fn=fake_summarize,
     )
-    assert seen["model"] == "glm-5.3"
+    assert seen["model"] == PRIMARY_MODEL_DEFAULT
     assert not str(seen["model"]).startswith("gemini-")
 
 
