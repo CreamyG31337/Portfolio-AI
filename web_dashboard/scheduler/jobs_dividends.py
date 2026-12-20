@@ -74,6 +74,42 @@ def is_canadian_ticker(ticker: str) -> bool:
     return ticker.endswith(canadian_suffixes)
 
 
+def dividend_symbol(ticker: str, currency: Optional[str]) -> str:
+    """Yahoo symbol for a holding's dividends and prices.
+
+    Funds store TSX listings bare with currency CAD (the TFSA's ``NXTG`` is NXTG.TO). The bare
+    symbol is the US fund, whose distributions are a different security's: on 2026-12-11 the US
+    NXTG's $22 capital-gains payout was booked as 2.86 new shares of a 3-share CAD holding.
+    """
+    t = ticker.upper().strip()
+    if str(currency or "").upper() == "CAD" and not is_canadian_ticker(t):
+        return f"{t}.TO"
+    return t
+
+
+def holding_currencies(trades: list[dict]) -> dict[tuple[str, str], str]:
+    """(fund, TICKER) -> the currency of the trade that opened the current holding.
+
+    Same rule as position building: a later DRIP or split row can't relabel a holding. ``trades``
+    must be in date order and carry fund, ticker, shares, reason and currency.
+    """
+    net: dict[tuple[str, str], Decimal] = {}
+    out: dict[tuple[str, str], str] = {}
+    for t in trades:
+        key = (t.get("fund"), str(t.get("ticker") or "").upper().strip())
+        if not key[0] or not key[1]:
+            continue
+        shares = Decimal(str(t.get("shares") or 0))
+        held = net.get(key, Decimal("0"))
+        if "SELL" in str(t.get("reason") or "").upper():
+            net[key] = held - shares
+        else:
+            if held <= 0 and shares > 0:
+                out[key] = str(t.get("currency") or "USD").upper()
+            net[key] = held + shares
+    return out
+
+
 def get_fund_type(fund_name: str, client) -> str:
     """Get fund type from database or fallback to config file."""
     try:
@@ -559,10 +595,17 @@ def _credit_cash_dividend(client, fund: str, currency: str, amount: Decimal) -> 
 
 def insert_drip_transaction(
     fund: str, ticker: str, evt: DividendEvent,
-    fund_type: str, dividend_mode: str, client, market_fetcher=None
+    fund_type: str, dividend_mode: str, client, market_fetcher=None,
+    currency: Optional[str] = None,
 ) -> bool:
-    """Insert DRIP transaction into DB."""
+    """Insert DRIP transaction into DB.
+
+    ``currency`` is the holding's currency from its opening trade. Without it the ticker's
+    suffix decides, which reads a bare TSX listing as the US security.
+    """
     try:
+        symbol = dividend_symbol(ticker, currency) if currency else ticker
+        currency = str(currency).upper() if currency else ('CAD' if is_canadian_ticker(ticker) else 'USD')
         # 1. Calc Shares
         eligible_shares = calculate_eligible_shares(fund, ticker, evt.ex_date, client)
         if eligible_shares <= 0:
@@ -570,7 +613,7 @@ def insert_drip_transaction(
             
         # 2. Calc Amounts
         gross_amount = eligible_shares * Decimal(str(evt.amount))
-        withholding_tax = calculate_withholding_tax(gross_amount, fund_type, ticker)
+        withholding_tax = calculate_withholding_tax(gross_amount, fund_type, symbol)
         net_amount = gross_amount - withholding_tax
         
         if net_amount <= 0:
@@ -578,14 +621,12 @@ def insert_drip_transaction(
             
         # 3. Get Price & Reinvest
         if market_fetcher is not None:
-            drip_price = get_price_on_date(ticker, evt.pay_date, market_fetcher=market_fetcher)
+            drip_price = get_price_on_date(symbol, evt.pay_date, market_fetcher=market_fetcher)
         else:
-            drip_price = get_price_on_date(ticker, evt.pay_date)
+            drip_price = get_price_on_date(symbol, evt.pay_date)
         if not drip_price:
-            logger.warning(f"Could not get price for {ticker} on {evt.pay_date}")
+            logger.warning(f"Could not get price for {symbol} on {evt.pay_date}")
             return False
-
-        currency = 'CAD' if is_canadian_ticker(ticker) else 'USD'
 
         # 3.5. Ensure ticker exists in securities table (required for FK constraint)
         if not client.ensure_ticker_in_securities(ticker, currency):
@@ -754,12 +795,25 @@ def process_dividends_job(lookback_days: int = 7) -> None:
         except Exception as e:
             logger.warning(f"Could not create shared MarketDataFetcher: {e}")
 
+        # Each holding's currency from its opening trade, so a bare TSX listing is looked up
+        # as TICKER.TO rather than as the US security with the same symbol.
+        try:
+            currencies = holding_currencies(fetch_all_rows(
+                client, "trade_log", select="fund, ticker, shares, reason, currency, date",
+                order="date", order_secondary="id",
+            ))
+        except Exception as e:
+            logger.warning(f"Could not load holding currencies, using ticker suffixes: {e}")
+            currencies = {}
+
         for fund, ticker in holdings:
             try:
-                # 1. Fetch Data (once per ticker, even when held by several funds)
-                if ticker not in dividend_cache:
-                    dividend_cache[ticker] = fetch_dividend_data(ticker)
-                events = dividend_cache[ticker]
+                currency = currencies.get((fund, str(ticker).upper().strip()))
+                symbol = dividend_symbol(ticker, currency) if currency else ticker
+                # 1. Fetch Data (once per symbol, even when held by several funds)
+                if symbol not in dividend_cache:
+                    dividend_cache[symbol] = fetch_dividend_data(symbol)
+                events = dividend_cache[symbol]
                 if not events:
                     continue
 
@@ -788,6 +842,7 @@ def process_dividends_job(lookback_days: int = 7) -> None:
                         dividend_mode,
                         client,
                         market_fetcher=market_fetcher,
+                        currency=currency,
                     )
                     if success:
                         stats['processed'] += 1

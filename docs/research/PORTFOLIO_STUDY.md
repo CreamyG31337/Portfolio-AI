@@ -82,10 +82,18 @@ the right values. ITA's post-split rows, labelled CAD at rate 1.0, were relabell
 `backups/split_fix_20261220/before.json` (not committed). Daily returns (part 3) use price ratios, so
 the track record above was not affected.
 
-**Still open: dividend rows in the wrong currency.**
-- 17 US holdings (AMAT, AOS, ASML, BITQ, CHD, CMI, COST, DIS, GD, GE, MCHP, MRVL, MU, NOK, RTX, TSM,
-  TXN) have one imported 2025 DRIP row priced in CAD. Position building let it flip the holding to
-  CAD at rate 1.0 for about one quarter, undervaluing it ~27% for that stretch. The code fix stops
-  this for new replays; the stored rows are unchanged.
-- The daily DRIP job wrote USD rows on 2026-12-11 for CIBR, QCLN and NXTG, which were bought in CAD.
-  Since then those positions are USD-labelled, and NXTG's row adds 2.86 shares to a 3-share holding.
+**TFSA currencies (fixed 2026-12-20).**
+- 16 US holdings (AMAT, AOS, ASML, CHD, CMI, COST, DIS, GD, GE, MCHP, MRVL, MU, NOK, RTX, TSM, TXN)
+  had one imported row priced in CAD (a 2025 DRIP, or AMAT's opening buy): the US price times
+  USD->CAD. Position building flipped each holding to CAD at rate 1.0 for about a quarter,
+  undervaluing it ~27%. Those rows were converted to USD at the fund's rate that day, and the
+  positions relabelled (BITQ had 2 such rows too).
+- CIBR, QCLN and NXTG are the TSX listings (CIBR.TO etc.), held in CAD. The dividend job looked them up
+  as the US funds and on 2026-12-11 booked their distributions as USD rows; NXTG's was the US fund's
+  $22 capital-gains payout, 2.86 new shares on a 3-share holding. The rows were deleted (the TSX
+  listings paid nothing that day) and the positions put back on the TSX price in CAD. The job now
+  takes a holding's currency from its opening trade and looks a bare CAD ticker up as `TICKER.TO`.
+- Net effect: the TFSA's 2026-12-18 value went from C$17,794 to C$16,633, mostly NXTG (C$-975).
+  Backup: `backups/currency_fix_20261220/before.json` (not committed).
+- Left alone: HERO (the TSX listing, correctly CAD), GE (Yahoo's history is adjusted for the 2024
+  spin-offs, so old trade prices don't match it), and the closed FOOD, QVCAQ and SFGYY.
