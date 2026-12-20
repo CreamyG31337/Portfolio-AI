@@ -1,7 +1,8 @@
 # research/backtest
 
 Offline strategy backtests. **Not used by the bot or the dashboard**: nothing here imports app code, and
-nothing imports this folder. Findings: `docs/research/REVELIO_TRADING_BACKTESTS.md`.
+nothing imports this folder. Findings: `docs/research/REVELIO_TRADING_BACKTESTS.md` and
+`docs/research/BACKTESTAI_BACKTEST_IDEAS.md`.
 
 | File | What it is |
 |---|---|
@@ -17,8 +18,10 @@ nothing imports this folder. Findings: `docs/research/REVELIO_TRADING_BACKTESTS.
 | `make_sp500.py` | Point-in-time S&P 500 membership (github.com/fja05680/sp500, MIT) plus yfinance prices; prints coverage. |
 | `power_check.py` | How big an effect the tests can detect, plus a planted-signal check of the bench itself. |
 | `recalibrate.py` | Searches for a working rule on 2011-2018 and tests it once on 2019-2026. |
-| `run_all.py` | Writes every variant into `strategies/`, runs them all, prints the table (`results/table.txt`). |
+| `run_all.py` | Writes every variant into `strategies/`, runs them all, prints the table. `--later DATE` starts a new account on DATE (`results/later_DATE/`). |
 | `trade_edge.py` | Per-trade return against SPY over the same days. Use this instead of the win rate. |
+| `honesty_report.py` | Sample size, calendar years, profit factor, excess vs SPY, top-5 and top-5% concentration, compounded-percent shuffle, losing streak. Writes `honesty.json`. |
+| `portfolio_study.py`, `trend_core.py` | The live holdings (read-only from Supabase): stress replay through past sell-offs, concentration, the real time-weighted return of what each fund held, and timing rules on today's holdings. Writes `results/portfolio_study.txt`. Findings: `docs/research/PORTFOLIO_STUDY.md`. |
 
 ## Run
 
@@ -28,6 +31,9 @@ From this folder, with the bot's venv:
 ../../venv/Scripts/python.exe make_data.py           # ~2 min, writes data/
 ../../venv/Scripts/python.exe run_all.py             # all variants (~20 min, the signals ones are slow); or: run_all.py turtle
 ../../venv/Scripts/python.exe trade_edge.py sigma_u2015_all3 turtle_u2015_stocks
+../../venv/Scripts/python.exe honesty_report.py turtle_u2015_stocks signals_u2015
+../../venv/Scripts/python.exe run_all.py --later 2019-01-01 turtle
+../../venv/Scripts/python.exe portfolio_study.py              # ~3 min; --refresh re-downloads prices
 ../../venv/Scripts/python.exe signal_cache.py U2015 && ../../venv/Scripts/python.exe signal_cache.py U2015 --verify
 ../../venv/Scripts/python.exe label_study.py U2015 U2010
 ../../venv/Scripts/python.exe judge.py check strategies/sigma_u2015_all3.py --no-log

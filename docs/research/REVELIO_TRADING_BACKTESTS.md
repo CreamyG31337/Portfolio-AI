@@ -2,7 +2,9 @@
 
 Revelio Trading (youtube.com/@RevelioTrading) is a YouTube channel that tests other traders' strategies,
 often with AI agents. This page records what we took from it, what we tested and what we learned, so the
-same ground does not have to be covered again. The last part tests the dashboard's own BUY/SELL signals. The code and how to rerun it are in `research/backtest/`.
+same ground does not have to be covered again. The last part tests the dashboard's own BUY/SELL signals. The code and how to rerun it are in `research/backtest/`. Later honesty checks taken from
+BacktestAI (sample size, year table, concentration, compounded-percent shuffle) are in
+`docs/research/BACKTESTAI_BACKTEST_IDEAS.md`.
 
 ## What the channel offers
 

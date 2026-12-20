@@ -1,10 +1,16 @@
 """Write every strategy variant as a file in strategies/, run each through judge.py, and print one table.
 
     python run_all.py                   (from this folder, with the bot's venv, after make_data.py)
+    python run_all.py --later 2019-01-01 turtle
 
 Each universe is tested from the year after its list was drawn up, so a stock is only in the test if it
 was already one of the largest companies before the test began: U2010 from 2011-01-01, U2015 from 2016-01-01.
+
+--later DATE starts a new account on DATE and writes results/later_DATE/. For Turtle and sigma the
+rules came from videos, so that pass is a later-period robustness check, not a fitted-parameter
+out-of-sample test.
 """
+import argparse
 import csv
 import json
 import os
@@ -104,7 +110,13 @@ def trade_stats(folder):
         return {"n": 0}
     keys = rows[0].keys()
     net = [float(r["net_result_usd"]) for r in rows]
-    out = {"n": len(rows), "win": sum(x > 0 for x in net) / len(net)}
+    wins = sum(x for x in net if x > 0)
+    losses = abs(sum(x for x in net if x < 0))
+    out = {
+        "n": len(rows),
+        "win": sum(x > 0 for x in net) / len(net),
+        "profit_factor": (wins / losses) if losses else None,
+    }
     t_in = next((k for k in keys if "entry_time" in k), None)
     t_out = next((k for k in keys if "exit_time" in k), None)
     if t_in and t_out:
@@ -117,19 +129,46 @@ def trade_stats(folder):
     return out
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("filters", nargs="*", help="only run strategy files whose name contains one of these")
+    parser.add_argument(
+        "--later",
+        metavar="DATE",
+        help="start a new account on DATE (YYYY-MM-DD) and write results/later_DATE/",
+    )
+    args = parser.parse_args(argv)
     files = write_files()
-    only = sys.argv[1:]
+    only = args.filters
+    out_root = RESULTS
+    start_override = args.later
+    if start_override:
+        out_root = os.path.join(RESULTS, f"later_{start_override}")
+        os.makedirs(out_root, exist_ok=True)
+        print(
+            f"later-period check from {start_override}: new account, earlier bars are history only",
+            file=sys.stderr,
+        )
     rows = []
     for u, stem, path in files:
         if only and not any(o in os.path.basename(path) for o in only):
             continue
-        cmd = [sys.executable, os.path.join(HERE, "judge.py"), "run", path, "--from", STARTS[u], "--out", RESULTS]
+        start = start_override or STARTS[u]
+        cmd = [
+            sys.executable,
+            os.path.join(HERE, "judge.py"),
+            "run",
+            path,
+            "--from",
+            start,
+            "--out",
+            out_root,
+        ]
         res = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
         if res.returncode:
             print(res.stdout[-2000:], res.stderr[-3000:])
             return 1
-        folder = os.path.join(RESULTS, os.path.splitext(os.path.basename(path))[0])
+        folder = os.path.join(out_root, os.path.splitext(os.path.basename(path))[0])
         with open(os.path.join(folder, "summary.json"), encoding="utf-8") as fh:
             s = json.load(fh)
         o = s["overall"]
@@ -137,14 +176,18 @@ def main():
                      "calmar": o["calmar"], "end": o["end_value"], **trade_stats(folder),
                      "by_year": {y["year"]: y for y in s["by_year"]}})
         print(f"done {u} {stem}", file=sys.stderr)
-    with open(os.path.join(RESULTS, "table.json"), "w", encoding="utf-8") as fh:
+    table_name = "table.json" if not start_override else f"table_later_{start_override}.json"
+    with open(os.path.join(RESULTS, table_name), "w", encoding="utf-8") as fh:
         json.dump(rows, fh, indent=1, default=str)
     print(f"{'universe':8s} {'variant':16s} {'CAGR':>7s} {'maxDD':>7s} {'Calmar':>6s} {'end $':>9s} "
-          f"{'trades':>6s} {'win':>5s} {'med d':>6s}")
+          f"{'trades':>6s} {'win':>5s} {'PF':>5s} {'med d':>6s}")
     for r in rows:
+        pf = r.get("profit_factor")
+        pf_txt = f"{pf:5.2f}" if isinstance(pf, float) else "  n/a"
         print(f"{r['universe']:8s} {r['variant']:16s} {r['cagr']*100:6.1f}% {r['maxdd']*100:6.1f}% "
               f"{r['calmar']:6.2f} {r['end']:9,.0f} {r.get('n', ''):>6} "
-              f"{(str(round(r['win']*100)) + '%') if 'win' in r else '':>5s} {r.get('median_days', ''):>6}")
+              f"{(str(round(r['win']*100)) + '%') if 'win' in r else '':>5s} {pf_txt} "
+              f"{r.get('median_days', ''):>6}")
     return 0
 
 
