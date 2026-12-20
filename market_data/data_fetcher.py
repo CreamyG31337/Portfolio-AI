@@ -54,6 +54,37 @@ PROXY_MAP = {
 }
 
 
+def trade_currency_by_ticker(trades: list[dict]) -> Dict[str, str]:
+    """Pick each ticker's trading currency from trade_log rows by majority vote.
+
+    Rows with price 0 (split adjustments, corporate actions) do not vote unless a ticker has
+    nothing else: an imported CRWD split labelled CAD used to win by being read last, which sent
+    the US stock's price lookups to the CRWD.TO CDR. Ties go to USD, as before.
+    """
+    votes: Dict[str, Dict[str, list]] = {}
+    for t in trades:
+        ticker = str(t.get("ticker") or "").upper()
+        if not ticker:
+            continue
+        currency = str(t.get("currency") or "USD").upper()
+        try:
+            priced = float(t.get("price") or 0) > 0
+        except (TypeError, ValueError):
+            priced = False
+        bucket = votes.setdefault(ticker, {"priced": [], "all": []})
+        bucket["all"].append(currency)
+        if priced:
+            bucket["priced"].append(currency)
+    out: Dict[str, str] = {}
+    for ticker, b in votes.items():
+        pool = b["priced"] or b["all"]
+        counts = {c: pool.count(c) for c in set(pool)}
+        best = max(counts.values())
+        winners = sorted(c for c, n in counts.items() if n == best)
+        out[ticker] = "USD" if "USD" in winners else winners[0]
+    return out
+
+
 @dataclass
 class FetchResult:
     """Result of a market data fetch operation."""
@@ -228,14 +259,11 @@ class MarketDataFetcher:
                 if os.getenv("SUPABASE_URL"):  # Only try if Supabase is configured
                     from web_dashboard.supabase_client import SupabaseClient
                     client = SupabaseClient(use_service_role=True)  # Bypass RLS for background jobs
-                    trades = client.supabase.table("trade_log")\
-                        .select("ticker, currency")\
-                        .execute()
-                    
+                    from web_dashboard.supabase_pagination import fetch_all_rows
+                    trades = fetch_all_rows(client, "trade_log", "id, ticker, currency, price", order="id")
+
                     supabase_count = 0
-                    for trade in trades.data:
-                        ticker = trade['ticker'].upper()
-                        currency = trade.get('currency', 'USD').upper()
+                    for ticker, currency in trade_currency_by_ticker(trades).items():
                         # Add or override (Supabase takes precedence if both exist)
                         self._portfolio_currency_cache[ticker] = currency
                         supabase_count += 1

@@ -59,9 +59,21 @@ equal weight, local currency). All are flattered by hindsight; only the gaps bet
 Same lesson as the large-cap backtests: on these stocks a trend filter cut the worst drop by about a
 third and cost about 4 points a year; the Turtle added nothing over holding.
 
-## Data problem found
+## Data problems found
 
-TFSA's `CRWD` row is labelled USD from 2025-10-15 but carries the Canadian CDR's price (about C$7–15),
-so its value was multiplied by the exchange rate until the row switched to CAD. (Chimera's `CRWD` is the
-US stock and its prices match Yahoo.) The study drops the one-day jump this causes and keeps funds
-separate, so it does not spread; the dashboard's values for those TFSA rows are still wrong.
+**TFSA `CRWD` (fixed 2026-12-20).** The TFSA holds the US stock, bought on Wealthsimple in 2022. Its
+stored price sat at the purchase price until 2025-10-14, then followed the CRWD.TO CDR (about C$8–16),
+and from 2026-07-02 the position was labelled CAD: the 2026-11-17 import recorded the 4:1 split row in
+CAD, and position building let the last trade's currency win. The holding showed about C$9 instead of
+about C$200. Fixed in code (the opening trade sets a position's currency; the price fetcher picks a
+ticker's currency by majority of priced trades) and in the data (both imported split rows, CRWD and
+ITA, relabelled USD; all 1,107 TFSA CRWD position rows repriced from the US stock; TFSA
+performance_metrics recomputed). Backup: `backups/crwd_fix_20261220/before.json` (not committed).
+
+**Still open: pre-split prices in the TFSA history.** The same import stored pre-split share counts
+with split-adjusted prices, so before each split the dashboard undervalues the holding by the split
+ratio: NVDA 10× before 2024-06-10, CMG 50× before 2024-06-26, and AVGO, SMCI, SONY, TSCO, ITA.
+Daily returns (part 3) use price ratios, so the track record above is not affected.
+
+**Still open: other TFSA import rows.** 23 TFSA tickers mix CAD and USD trade rows (mostly DRIPs),
+and `NXTG` has a 2.86-share "DRIP" on a 3-share position on 2026-12-11.

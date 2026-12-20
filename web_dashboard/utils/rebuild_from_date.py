@@ -89,10 +89,15 @@ def _apply_trade_to_positions(
                 running_positions[ticker]["cost"] = Decimal("0")
     else:
         # BUY (and any non-SELL / non-DIVIDEND action already filtered by caller)
+        opening = running_positions[ticker]["shares"] <= 0
         lots_by_ticker[ticker].append((shares, price))
         running_positions[ticker]["shares"] += shares
         running_positions[ticker]["cost"] += shares * price
-        running_positions[ticker]["currency"] = currency
+        # The trade that opens a position sets its currency. A later split, DRIP or
+        # corporate-action row cannot flip it: the TFSA import labelled CRWD's split
+        # CAD, which turned a US holding into CAD and priced it from the CRWD.TO CDR.
+        if opening:
+            running_positions[ticker]["currency"] = currency
 
 
 def rebuild_fund_from_date(

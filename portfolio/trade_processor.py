@@ -618,9 +618,12 @@ class TradeProcessor:
                         running_positions[ticker]['cost'] = Decimal('0')
             else:
                 # Default to BUY for all other trades
+                opening = running_positions[ticker]['shares'] <= 0
                 running_positions[ticker]['shares'] += trade.shares
                 running_positions[ticker]['cost'] += trade.cost_basis
-                running_positions[ticker]['currency'] = trade.currency
+                # Only the opening trade sets currency (a later split/DRIP row may be mislabelled).
+                if opening:
+                    running_positions[ticker]['currency'] = trade.currency
         
         # Convert to Position objects
         positions = []

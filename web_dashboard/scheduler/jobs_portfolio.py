@@ -746,20 +746,24 @@ def update_portfolio_prices_job(
                                     running_positions[ticker]['cost'] = Decimal('0')
                         else:
                             # Default to BUY
+                            opening = running_positions[ticker]['shares'] <= 0
                             running_positions[ticker]['shares'] += shares
                             running_positions[ticker]['cost'] += cost
                             currency = trade.get('currency', 'USD')
-                            # Validate currency: must be a non-empty string and not 'nan'
-                            if currency and isinstance(currency, str):
-                                currency_upper = currency.strip().upper()
-                                if currency_upper and currency_upper not in ('NAN', 'NONE', 'NULL', ''):
-                                    running_positions[ticker]['currency'] = currency_upper
+                            # Only the trade that opens a position sets its currency: a later
+                            # split/DRIP row labelled differently must not flip it (TFSA CRWD).
+                            if opening:
+                                # Validate currency: must be a non-empty string and not 'nan'
+                                if currency and isinstance(currency, str):
+                                    currency_upper = currency.strip().upper()
+                                    if currency_upper and currency_upper not in ('NAN', 'NONE', 'NULL', ''):
+                                        running_positions[ticker]['currency'] = currency_upper
+                                    else:
+                                        # Invalid currency string - keep default 'USD'
+                                        logger.warning(f"⚠️ Trade for '{ticker}' in fund '{fund_name}' has invalid currency '{currency}'. Defaulting to USD.")
                                 else:
-                                    # Invalid currency string - keep default 'USD'
-                                    logger.warning(f"⚠️ Trade for '{ticker}' in fund '{fund_name}' has invalid currency '{currency}'. Defaulting to USD.")
-                            else:
-                                # If currency is None or not a string, keep default 'USD'
-                                logger.warning(f"⚠️ Trade for '{ticker}' in fund '{fund_name}' has missing currency. Defaulting to USD.")
+                                    # If currency is None or not a string, keep default 'USD'
+                                    logger.warning(f"⚠️ Trade for '{ticker}' in fund '{fund_name}' has missing currency. Defaulting to USD.")
                     
                     # Filter to only positions with shares > 0
                     current_holdings = {
@@ -1662,10 +1666,12 @@ def backfill_portfolio_prices_range(
                                     if running_positions[ticker]['cost'] < 0:
                                         running_positions[ticker]['cost'] = Decimal('0')
                             else:
+                                opening = running_positions[ticker]['shares'] <= 0
                                 running_positions[ticker]['shares'] += shares
                                 running_positions[ticker]['cost'] += cost
                                 currency = trade.get('currency', 'USD')
-                                if currency and isinstance(currency, str):
+                                # Only the opening trade sets currency (a later split/DRIP row may be mislabelled).
+                                if opening and currency and isinstance(currency, str):
                                     currency_upper = currency.strip().upper()
                                     if currency_upper and currency_upper not in ('NAN', 'NONE', 'NULL', ''):
                                         running_positions[ticker]['currency'] = currency_upper
