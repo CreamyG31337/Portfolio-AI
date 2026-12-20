@@ -25,6 +25,7 @@ reintroduce a 2× overstatement if `trade_log` is already adjusted and Yahoo
 
 | Ticker | Ratio | Ex-date | Funds | Applied | Method |
 |---|---|---|---|---|---|
+| NVDA 10:1, CMG 50:1, AVGO 10:1, SMCI 10:1, SONY 5:1, TSCO 5:1, CRWD 4:1, ITA 3:1 | — | 2024-06-10 to 2026-11-05 | TFSA | 2026-12-20 | Manual repair of the 2026-11-17 Wealthsimple import, which kept pre-split shares plus a "Stock split adjustment" trade while the history was priced split-adjusted (pre-split rows undervalued by the ratio). Pre-split trades scaled, adjustment rows deleted, pre-split position shares scaled, ledger rows `source = 'manual'` (TFSA ITA was `unconfirmed`). Backup `backups/split_fix_20261220/`. See docs/research/PORTFOLIO_STUDY.md. |
 | ITA | 3:1 | 2026-11-05 | RRSP Lance Webull, TFSA | 2026-11-13 | `split_guard` (first run). Shares 12 → 36 and 0.453763 → 1.361289; 7 position rows each from 11-05. Had shown a phantom −$1,526 / −$58 P&L for 8 days. |
 | CRWD | 4:1 | 2026-07-02 (cliff in our data 07-01) | Project Chimera | 2026-11-13 | `split_guard`. 0.7261 → 2.9044 shares; 97 position rows from 07-01. Undervalued by ~$500 for 4.5 months. |
 | MNST | 2:1 | 2026-08-11 | RRSP Lance Webull, TFSA | 2026-08-13 | `trade_log` adjust via `debug/apply_stock_split.py` + 6-row targeted `portfolio_positions` repair (`date_only >= 2026-08-10`). **No rebuild.** |

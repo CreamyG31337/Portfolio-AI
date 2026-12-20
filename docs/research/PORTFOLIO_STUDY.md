@@ -70,10 +70,22 @@ ticker's currency by majority of priced trades) and in the data (both imported s
 ITA, relabelled USD; all 1,107 TFSA CRWD position rows repriced from the US stock; TFSA
 performance_metrics recomputed). Backup: `backups/crwd_fix_20261220/before.json` (not committed).
 
-**Still open: pre-split prices in the TFSA history.** The same import stored pre-split share counts
-with split-adjusted prices, so before each split the dashboard undervalues the holding by the split
-ratio: NVDA 10× before 2024-06-10, CMG 50× before 2024-06-26, and AVGO, SMCI, SONY, TSCO, ITA.
-Daily returns (part 3) use price ratios, so the track record above is not affected.
+**TFSA splits (fixed 2026-12-20).** The same import stored pre-split share counts plus a "Stock split
+adjustment" trade that added the extra shares on the ex-date, while the position history was priced
+from Yahoo's split-adjusted closes. Before each split the holding was undervalued by the split ratio:
+NVDA 10× before 2024-06-10, CMG 50× before 2024-06-26, and AVGO, SMCI, SONY, TSCO, CRWD and ITA. The
+TFSA was understated by C$470 at the end of 2022, C$870 at the end of 2023 and C$1,280 just before the
+NVDA split. All 8 were converted to the codebase's post-split convention (`apply_stock_split()`):
+pre-split trades scaled (shares × ratio, price ÷ ratio), the adjustment rows deleted, pre-split
+position shares scaled, one `applied` row per split in `corporate_actions`. A rebuild now reproduces
+the right values. ITA's post-split rows, labelled CAD at rate 1.0, were relabelled USD. Backup:
+`backups/split_fix_20261220/before.json` (not committed). Daily returns (part 3) use price ratios, so
+the track record above was not affected.
 
-**Still open: other TFSA import rows.** 23 TFSA tickers mix CAD and USD trade rows (mostly DRIPs),
-and `NXTG` has a 2.86-share "DRIP" on a 3-share position on 2026-12-11.
+**Still open: dividend rows in the wrong currency.**
+- 17 US holdings (AMAT, AOS, ASML, BITQ, CHD, CMI, COST, DIS, GD, GE, MCHP, MRVL, MU, NOK, RTX, TSM,
+  TXN) have one imported 2025 DRIP row priced in CAD. Position building let it flip the holding to
+  CAD at rate 1.0 for about one quarter, undervaluing it ~27% for that stretch. The code fix stops
+  this for new replays; the stored rows are unchanged.
+- The daily DRIP job wrote USD rows on 2026-12-11 for CIBR, QCLN and NXTG, which were bought in CAD.
+  Since then those positions are USD-labelled, and NXTG's row adds 2.86 shares to a 3-share holding.
