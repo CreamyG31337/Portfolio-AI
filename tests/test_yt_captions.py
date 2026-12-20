@@ -307,3 +307,72 @@ def test_both_deps_missing_reports_dependency(monkeypatch: pytest.MonkeyPatch) -
         fetch_caption_text("jNQXAC9IVRw", include_metadata=False)
     assert exc.value.reason == "dependency"
     assert "neither" in str(exc.value)
+
+
+def _make_raising_yt_dlp(message: str) -> MagicMock:
+    class RaisingYDL:
+        def __init__(self, opts: dict) -> None:
+            pass
+
+        def __enter__(self) -> "RaisingYDL":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            raise Exception(message)
+
+    fake = MagicMock()
+    fake.YoutubeDL = RaisingYDL
+    return fake
+
+
+_BOT_WALL = (
+    "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you\u2019re not a bot. "
+    "This helps protect our community."
+)
+
+
+def test_ytdlp_bot_wall_is_blocked_not_age_restricted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bot wall contains "sign in", but it is an IP block (2026-12-19).
+
+    Misread as ``age_restricted`` it skipped rotation, and the poller treated
+    the video as settled and moved its cursor past it.
+    """
+    _install_fake_modules(
+        monkeypatch,
+        transcript_api=_make_failing_transcript_api(Exception("odd")),
+        errors=_make_errors_module(),
+        yt_dlp=_make_raising_yt_dlp(_BOT_WALL),
+    )
+    with pytest.raises(CaptionFetchError) as exc:
+        fetch_caption_text(
+            "jNQXAC9IVRw", include_metadata=False, allow_rotation=False
+        )
+    assert exc.value.reason == "blocked"
+
+
+def test_ytdlp_real_age_gate_stays_age_restricted(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_modules(
+        monkeypatch,
+        transcript_api=_make_failing_transcript_api(Exception("odd")),
+        errors=_make_errors_module(),
+        yt_dlp=_make_raising_yt_dlp(
+            "ERROR: Sign in to confirm your age. This video may be inappropriate"
+        ),
+    )
+    with pytest.raises(CaptionFetchError) as exc:
+        fetch_caption_text(
+            "jNQXAC9IVRw", include_metadata=False, allow_rotation=False
+        )
+    assert exc.value.reason == "age_restricted"
+
+
+def test_metadata_bot_wall_is_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from yt_captions import fetch_video_metadata
+
+    _install_fake_modules(monkeypatch, yt_dlp=_make_raising_yt_dlp(_BOT_WALL))
+    with pytest.raises(CaptionFetchError) as exc:
+        fetch_video_metadata("jNQXAC9IVRw")
+    assert exc.value.reason == "blocked"

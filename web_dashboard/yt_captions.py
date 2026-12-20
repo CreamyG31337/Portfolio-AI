@@ -585,6 +585,10 @@ def _fetch_via_ytdlp(video_id: str, languages: Sequence[str]) -> CaptionResult:
                 info = ydl.extract_info(url, download=True)
         except Exception as exc:
             msg = str(exc).lower()
+            # "Sign in to confirm you're not a bot" is an IP block, not an age
+            # gate. Checked first because it also contains "sign in".
+            if "not a bot" in msg or "429" in msg or "too many requests" in msg:
+                raise CaptionFetchError("blocked", str(exc), video_id) from exc
             if "sign in" in msg or "age" in msg:
                 raise CaptionFetchError("age_restricted", str(exc), video_id) from exc
             if "private" in msg or "unavailable" in msg or "removed" in msg:
@@ -818,7 +822,7 @@ def fetch_video_metadata(video_id_or_url: str) -> VideoMetadata:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
         msg = str(exc).lower()
-        if "blocked" in msg or "429" in msg or "too many requests" in msg:
+        if "blocked" in msg or "not a bot" in msg or "429" in msg or "too many requests" in msg:
             raise CaptionFetchError(
                 "blocked", f"metadata fetch blocked: {exc}", video_id
             ) from exc
@@ -997,7 +1001,7 @@ def _flat_playlist_entries(target: str, limit: int) -> list[dict]:
             info = ydl.extract_info(target, download=False)
     except Exception as exc:
         msg = str(exc).lower()
-        if "blocked" in msg or "429" in msg or "too many requests" in msg:
+        if "blocked" in msg or "not a bot" in msg or "429" in msg or "too many requests" in msg:
             raise CaptionFetchError(
                 "blocked", f"listing client blocked: {exc}"
             ) from exc
