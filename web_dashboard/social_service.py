@@ -1692,6 +1692,9 @@ company. Ordinary words that happen to look like symbols are not tickers.
                 continue
             seen.add(sym)
             try:
+                # TODO: this is one Supabase request per ticker. Fetch them all with a
+                # single `.in_("ticker", symbols)` query before the loop. Keep the
+                # inserts per row, so one bad row doesn't lose the others.
                 company_info = self._lookup_company_info(sym)
                 insert_query = """
                     INSERT INTO extracted_tickers
