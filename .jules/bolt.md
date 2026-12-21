@@ -112,3 +112,12 @@
 ## 2025-02-23 - [Batching PostgREST operations in SocialService]
 **Learning:** Found a hot path in `web_dashboard/social_service.py` where a nested loop iteratively called `postgres.execute_update` for every extracted social post (and then once more per metric) over potentially thousands of rows, causing a massive N+1 bottleneck.
 **Action:** Always replace per-row `postgres.execute_update` inside iterative extraction loops with a single, aggregated `postgres.execute_many` call to improve efficiency and eliminate N+1 latency.
+
+## 2026-12-21 - Batching must keep per-row error handling (PRs #659, #675, #679, #682 rejected)
+**Learning:** All four replaced per-row writes with one batch and lost the per-row `try/except`, so one bad row drops every other row.
+- `sec_filings_job` (#682): a filing that always fails would block all new filings for that ticker on every run.
+- `apply_trade_quality_overrides` (#679): it created the corrected sibling *before* marking the bad trade as garbage. If the sibling fails, the bad trade stays visible. Mark first, then link.
+- `request_manual_ticker_analysis` (#679): it added tickers to `legacy_added` before the insert, so a failed insert was reported as a success.
+- `_persist_extracted_tickers` (#659, #675): #659 lost every ticker on one failure. #675 had a fallback, but the test fake has no `execute_many`, so the tests only ever ran the fallback.
+Also, psycopg2's `executemany` still sends one statement per row; it only saves the connection and commit overhead.
+**Action:** Leave small per-row writes alone. If a batch is worth it, fall back to per-row writes on failure and test both paths. Check open PRs first: #659 and #675 were the same fix, as were #657, #676, #677, #678 and #681.
