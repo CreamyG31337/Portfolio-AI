@@ -120,3 +120,18 @@ See `debug/apply_stock_split.py` and `debug/README.md`. Pair every split
 `trade_log` apply with a targeted position UPDATE (`shares = <pre-split>`
 guard). Never use a full historical rebuild as the split fix while the
 provider's history is unadjusted.
+
+## Snapshot gap repair (2026-12-22)
+
+Not a corporate action, recorded here because it touched the same rows. An audit of every
+snapshot day against `trade_log` found holes left by interrupted backfills (2026-06-27 and
+2026-11-17) and US holidays. `web_dashboard/scripts/repair_snapshot_gaps_20261222.py`:
+
+- RRSP: 293 rows added on 2026-03-25, 26, 27, 30 and 2026-04-06, 07.
+- RRSP: ITA and MNST put on the post-split basis for 2026-03-30 to 2026-04-02 (7 rows).
+- TFSA: 183 rows added on six US holidays (2022-11-24 to 2026-07-03).
+- TFSA: ITA repriced on 1,122 days since 2022. Those rows held about 1.4x the USD price.
+
+Backups of changed rows and the ids of added rows: `backups/snapshot_gaps_20261222/`.
+Known and left alone: many older backfilled prices are 3-9% low because they were stored
+dividend-adjusted.
