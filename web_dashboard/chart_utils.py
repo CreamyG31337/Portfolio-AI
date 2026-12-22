@@ -1961,6 +1961,7 @@ def create_ticker_price_chart(
     congress_trades: Optional[List[Dict[str, Any]]] = None,
     user_trades: Optional[List[Dict[str, Any]]] = None,
     etf_trades: Optional[List[Dict[str, Any]]] = None,
+    insider_trades: Optional[List[Dict[str, Any]]] = None,
     trade_price_df: Optional[pd.DataFrame] = None,
     chart_range: str = "3m",
     chart_range_label: Optional[str] = None,
@@ -1975,9 +1976,10 @@ def create_ticker_price_chart(
         use_solid_lines: If True, uses solid lines for benchmarks instead of dashed
         theme: User theme preference ('dark', 'light', or 'system'). Defaults to 'system'.
               Use 'dark' for dark mode, 'light' for light mode, or 'system' to default to light.
-        congress_trades: Optional list of congress trade dictionaries to display as markers
-        user_trades: Optional list of user trade dictionaries (from trade_log) to display as markers
-        etf_trades: Optional list of ETF trade dictionaries (from get_etf_holding_trades) to display as markers
+        congress_trades: Optional congress trades, drawn in their own row below the price
+        user_trades: Optional user trades (from trade_log), the only markers on the price line
+        etf_trades: Optional ETF trades (from get_etf_holding_trades), drawn in their own row
+        insider_trades: Optional insider trades (from insider_trades), drawn in their own row
         trade_price_df: Optional full-resolution price DataFrame to align trade markers
         chart_range: Range key (3m, 6m, 1y, 5y) for legend/title text; not used for math.
         chart_range_label: Optional override for captions (e.g. calendar years ``2020–2024``).
@@ -2101,237 +2103,6 @@ def create_ticker_price_chart(
         benchmark_total_time = time.time() - benchmark_start
         logger.info(f"⏱️ create_ticker_price_chart - All benchmarks: {benchmark_total_time:.2f}s")
     
-    # Helper function to strip timezone info for safe comparison
-    def _ensure_tz_naive(ts):
-        """Ensure a timestamp is tz-naive for comparison."""
-        ts = pd.to_datetime(ts)
-        if ts.tzinfo is not None:
-            ts = ts.tz_localize(None)
-        return ts
-
-    # Helper function to find closest price date
-    def find_closest_price_date(trade_date, df_dates, date_to_price, max_days=7):
-        """Find closest price date and return (closest_date, y_value) or None if too far."""
-        trade_date_naive = _ensure_tz_naive(trade_date).normalize()
-
-        def date_diff(date_val):
-            date_normalized = _ensure_tz_naive(date_val).normalize()
-            return abs((date_normalized - trade_date_naive).total_seconds())
-
-        closest_date = min(df_dates, key=date_diff)
-        closest_date_normalized = _ensure_tz_naive(closest_date).normalize()
-        days_diff = abs((closest_date_normalized - trade_date_naive).days)
-        if days_diff > max_days:
-            return None
-
-        y_value = date_to_price.get(closest_date, None)
-        return (closest_date, y_value) if y_value is not None else None
-    
-    # Create date lookup for price values (used by both congress and user trades)
-    date_to_price = dict(zip(trade_df['date'], trade_df['normalized'])) if len(trade_df) > 0 else {}
-    
-    # Add user trades markers if provided (larger markers, different colors)
-    if user_trades and len(trade_df) > 0:
-        logger.info(f"📍 Plotting {len(user_trades)} user trades on chart")
-        plotted_count = 0
-        # Oldest first so the first marker (and unified-hover order) is the buy, not a later sell
-        ordered_trades = sorted(
-            user_trades,
-            key=lambda t: str(t.get("date") or ""),
-        )
-        for trade in ordered_trades:
-            trade_date_str = trade.get('date')
-            if not trade_date_str:
-                logger.warning(f"Skipping user trade with no date: {trade}")
-                continue
-
-            try:
-                trade_date = _ensure_tz_naive(pd.to_datetime(trade_date_str)).normalize()
-                result = find_closest_price_date(trade_date, trade_df['date'], date_to_price, max_days=30)
-                if not result:
-                    logger.warning(
-                        f"No price data within 30 days for user trade on {trade_date_str} "
-                        f"(price data range: {trade_df['date'].min()} to {trade_df['date'].max()})"
-                    )
-                    continue
-                closest_date, y_value = result
-
-                shares = float(trade.get('shares') or 0)
-                reason = str(trade.get('reason') or '')
-                price = float(trade.get('price') or 0)
-                fund_name = str(trade.get('fund') or 'Unknown')
-                kind = trade_display_action(trade)
-
-                if kind == "DIVIDEND":
-                    color = '#9333ea'  # Purple for dividends
-                    symbol = 'star'
-                    trade_label = 'DRIP' if 'DRIP' in reason.upper() else 'Dividend'
-                    marker_size = 14
-                elif kind == "SELL":
-                    color = '#dc2626'  # Bright red for user sells
-                    symbol = 'triangle-down'
-                    trade_label = 'Sell'
-                    marker_size = 16
-                else:
-                    color = '#16a34a'  # Bright green for user buys
-                    symbol = 'triangle-up'
-                    trade_label = 'Buy'
-                    marker_size = 16
-
-                # Format date for display
-                display_date = pd.to_datetime(trade_date_str).strftime('%Y-%m-%d')
-
-                fig.add_trace(go.Scatter(
-                    x=[closest_date],
-                    y=[y_value],
-                    mode='markers',
-                    name=f"My {trade_label}",
-                    marker=dict(
-                        size=marker_size,
-                        color=color,
-                        symbol=symbol,
-                        line=dict(width=2, color='white')
-                    ),
-                    hovertemplate=f'<b>My {trade_label}</b><br>' +
-                                f'Date: {display_date}<br>' +
-                                f'Shares: {abs(shares):,.4f}<br>' +
-                                f'Price: ${price:,.2f}<br>' +
-                                f'Fund: {fund_name}<extra></extra>',
-                    showlegend=False,
-                    legendgroup='user_trades'
-                ))
-                plotted_count += 1
-            except Exception as e:
-                logger.warning(f"Error plotting user trade {trade.get('date')}: {e}", exc_info=True)
-                continue
-        logger.info(f"📍 Plotted {plotted_count}/{len(user_trades)} user trade markers")
-    elif user_trades:
-        logger.warning(f"Have {len(user_trades)} user trades but trade_df is empty - cannot plot markers")
-    
-    # Add congress trades markers if provided (smaller markers, muted colors)
-    if congress_trades and len(trade_df) > 0:
-        for trade in congress_trades:
-            trade_date_str = trade.get('transaction_date')
-            if not trade_date_str:
-                continue
-            
-            try:
-                trade_date = _ensure_tz_naive(pd.to_datetime(trade_date_str)).normalize()
-                result = find_closest_price_date(trade_date, trade_df['date'], date_to_price, max_days=7)
-                if not result:
-                    continue
-                closest_date, y_value = result
-
-                trade_type = trade.get('type', 'Unknown')
-                politician = trade.get('politician', 'Unknown')
-                amount = trade.get('amount', 'N/A')
-                chamber = trade.get('chamber', '')
-
-                # Muted colors for congress trades (smaller, less prominent)
-                if trade_type == 'Purchase':
-                    color = '#86efac'  # Light green (muted)
-                    symbol = 'diamond'
-                elif trade_type == 'Sale':
-                    color = '#fca5a5'  # Light red (muted)
-                    symbol = 'diamond'
-                else:
-                    color = '#c4b5fd'  # Light purple (muted)
-                    symbol = 'diamond'
-
-                fig.add_trace(go.Scatter(
-                    x=[closest_date],
-                    y=[y_value],
-                    mode='markers',
-                    name=f"Congress {trade_type}",
-                    marker=dict(
-                        size=10,  # Smaller than user trades
-                        color=color,
-                        symbol=symbol,
-                        line=dict(width=1, color='#666666')
-                    ),
-                    hovertemplate=f'<b>Congress Trade</b><br>' +
-                                f'Date: {trade_date_str}<br>' +
-                                f'Type: {trade_type}<br>' +
-                                f'Politician: {politician}<br>' +
-                                f'Chamber: {chamber}<br>' +
-                                f'Amount: {amount}<extra></extra>',
-                    showlegend=False,
-                    legendgroup='congress_trades'
-                ))
-            except Exception as e:
-                logger.warning(f"Error plotting congress trade {trade_date_str}: {e}")
-                continue
-    
-    # Add ETF trades markers if provided (hexagon markers, muted blue/orange colors)
-    if etf_trades and len(trade_df) > 0:
-        for trade in etf_trades:
-            trade_date_str = trade.get('trade_date')
-            if not trade_date_str:
-                continue
-            
-            try:
-                trade_date = _ensure_tz_naive(pd.to_datetime(trade_date_str)).normalize()
-                result = find_closest_price_date(trade_date, trade_df['date'], date_to_price, max_days=7)
-                if not result:
-                    continue
-                closest_date, y_value = result
-
-                trade_type = trade.get('trade_type', 'Unknown')
-                etf_ticker = trade.get('etf_ticker', 'Unknown')
-                shares_change = trade.get('shares_change', 0)
-                shares_after = trade.get('shares_after', 0)
-                
-                # Convert numeric types from Postgres (may be Decimal strings)
-                try:
-                    shares_change = float(shares_change) if shares_change else 0
-                    shares_after = float(shares_after) if shares_after else 0
-                except (TypeError, ValueError):
-                    shares_change = 0
-                    shares_after = 0
-                
-                # Color scheme for ETF trades (distinct from user and congress trades)
-                if trade_type == 'Purchase':
-                    color = '#3b82f6'  # Blue for ETF buys
-                    symbol = 'hexagon'
-                elif trade_type == 'Sale':
-                    color = '#f97316'  # Orange for ETF sells
-                    symbol = 'hexagon'
-                else:
-                    color = '#a3a3a3'  # Gray for unknown
-                    symbol = 'hexagon'
-                
-                # Format shares for display with +/- sign for clarity
-                if shares_change >= 1 or shares_change <= -1:
-                    shares_display = f"{shares_change:+,.0f}"  # +50,000 or -50,000
-                else:
-                    shares_display = f"{shares_change:+,.4f}"  # +0.5000 or -0.5000
-                shares_after_display = f"{shares_after:,.0f}" if shares_after >= 1 else f"{shares_after:,.4f}"
-                
-                # Action text for clarity
-                action_text = "Added" if trade_type == 'Purchase' else "Reduced"
-                
-                fig.add_trace(go.Scatter(
-                    x=[closest_date],
-                    y=[y_value],
-                    mode='markers',
-                    name=f"ETF {trade_type}",
-                    marker=dict(
-                        size=12,  # Medium size (between user trades and congress trades)
-                        color=color,
-                        symbol=symbol,
-                        line=dict(width=1, color='white')
-                    ),
-                    hovertemplate=f'<b>{etf_ticker} {action_text}</b><br>' +
-                                f'Date: {trade_date_str}<br>' +
-                                f'Shares: {shares_display}<br>' +
-                                f'Now Holds: {shares_after_display}<extra></extra>',
-                    showlegend=False,
-                    legendgroup='etf_trades'
-                ))
-            except Exception as e:
-                logger.warning(f"Error plotting ETF trade {trade_date_str}: {e}")
-                continue
-    
     # Get theme configuration (ensure theme is never None)
     theme = theme or 'system'
     theme_config = get_chart_theme_config(theme)
@@ -2369,15 +2140,31 @@ def create_ticker_price_chart(
         hovermode='x unified',
         template=theme_config['template'],
         height=500,
+        margin=dict(t=110),
+        # Above the plot: inside it, the legend can cover the user's earliest trades
         legend=dict(
-            yanchor="top",
-            y=0.99,
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
             xanchor="left",
-            x=0.01,
+            x=0,
             bgcolor=theme_config['legend_bg_color']
         )
     )
     
+    from ticker_chart_trades import add_outside_trade_lanes, add_own_trades, outside_trade_lanes
+
+    add_outside_trade_lanes(
+        fig,
+        outside_trade_lanes(etf_trades, congress_trades, insider_trades),
+        df['date'].min(),
+        df['date'].max(),
+    )
+    if user_trades:
+        # Last, so nothing is drawn over them
+        drawn = add_own_trades(fig, user_trades, trade_df)
+        logger.info(f"📍 Plotted {drawn}/{len(user_trades)} user trades for {ticker_symbol}")
+
     return fig
 
 

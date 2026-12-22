@@ -151,6 +151,14 @@ def process_retry_queue_job() -> None:
                     mark_resolved(job_name, target_date, entity_id, entity_type)
                     resolved_count += 1
                     logger.info(f"  ✅ Retry succeeded: {job_name} {target_date} {entity_id or 'all_funds'}")
+                elif job_name == 'dividend_processing':
+                    from scheduler.jobs_dividends import process_dividends_job
+
+                    # Looks back over recent days and skips dividends already recorded.
+                    process_dividends_job(lookback_days=7)
+                    mark_resolved(job_name, target_date, entity_id, entity_type)
+                    resolved_count += 1
+                    logger.info(f"  ✅ Retry succeeded: {job_name} {target_date}")
                 else:
                     # Unknown job type - mark as abandoned
                     logger.warning(f"  ⚠️  Unknown job type: {job_name} - marking as abandoned")

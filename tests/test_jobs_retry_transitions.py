@@ -157,3 +157,22 @@ def test_backfill_that_reports_failure_is_not_resolved(monkeypatch):
 
     assert calls["mark_resolved"] == []
     assert len(calls["mark_pending_retry"]) == 1
+
+
+def test_interrupted_dividend_run_is_retried(monkeypatch):
+    from web_dashboard.scheduler import jobs_retry
+
+    calls = _install_retry_job_stubs(
+        monkeypatch, retry_count=0, raise_error=None, job_name="dividend_processing"
+    )
+    lookbacks: list[int] = []
+    dividends = types.ModuleType("scheduler.jobs_dividends")
+    dividends.process_dividends_job = lambda lookback_days: lookbacks.append(lookback_days)
+    monkeypatch.setitem(sys.modules, "scheduler.jobs_dividends", dividends)
+    monkeypatch.setattr(jobs_retry, "log_job_execution", lambda *args, **kwargs: None)
+
+    jobs_retry.process_retry_queue_job()
+
+    assert lookbacks == [7]
+    assert len(calls["mark_resolved"]) == 1
+    assert calls["mark_abandoned"] == []

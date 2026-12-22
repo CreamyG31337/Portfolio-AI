@@ -34,7 +34,7 @@ from pathlib import Path
 import yfinance as yf
 import plotly.graph_objs as go
 import plotly.utils
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Sequence
 import logging
 import requests
 import threading
@@ -4352,28 +4352,37 @@ def _get_ticker_chart_data_cached(
     from chart_utils import downsample_price_data
     price_df = downsample_price_data(price_df, span_days)
 
-    # Fetch congress trades for this ticker within the chart date range
-    congress_trades = []
-    try:
-        from cache_version import get_cache_version
-        refresh_key = get_cache_version()
+    def fetch_disclosed_trades(
+        table: str, columns: str, extra_filters: Sequence[tuple[str, str, Any]] = ()
+    ) -> List[Dict[str, Any]]:
+        """Congress or insider trades in the chart's range; empty if they can't be read."""
+        from supabase_pagination import fetch_all_rows
 
-        start_date = chart_start_iso
-        end_date = chart_end_iso
+        try:
+            return fetch_all_rows(
+                supabase_client,
+                table,
+                columns,
+                filters=[
+                    ("ticker", "eq", ticker),
+                    ("transaction_date", "gte", chart_start_iso),
+                    ("transaction_date", "lte", chart_end_iso),
+                    *extra_filters,
+                ],
+                order="id",
+            )
+        except Exception as e:
+            logger.warning(f"Error fetching {table} for chart: {e}")
+            return []
 
-        # Fetch congress trades (returns {trades: [...], total, has_more}; we need the list)
-        congress_result = get_congress_trades_cached(
-            supabase_client,
-            refresh_key,
-            ticker_filter=ticker,
-            start_date=start_date,
-            end_date=end_date,
-            _postgres_client=None  # Not needed for basic trade data
-        )
-        congress_trades = congress_result.get("trades", []) if isinstance(congress_result, dict) else []
-    except Exception as e:
-        logger.warning(f"Error fetching congress trades for chart: {e}")
-        # Continue without congress trades if there's an error
+    congress_trades = fetch_disclosed_trades(
+        "congress_trades_enriched",
+        "transaction_date, type, politician, amount",
+        extra_filters=[("quality_status", "neq", "garbage")],
+    )
+    insider_trades = fetch_disclosed_trades(
+        "insider_trades", "transaction_date, type, insider_name, shares"
+    )
 
     # Fetch user trades for this ticker (no date filter - chart_utils handles
     # alignment via find_closest_price_date which skips out-of-range trades)
@@ -4428,6 +4437,7 @@ def _get_ticker_chart_data_cached(
         congress_trades=congress_trades,
         user_trades=user_trades,
         etf_trades=etf_trades,
+        insider_trades=insider_trades,
         trade_price_df=full_price_df,
         chart_range=chart_range,
         chart_range_label=range_label,
