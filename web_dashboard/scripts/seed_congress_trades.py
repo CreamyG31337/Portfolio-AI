@@ -105,46 +105,7 @@ def preload_politician_states():
     if not client:
         _POLITICIAN_CACHE_LOADED = True
         return
-    # If not found by bioguide, try to find by name (case insensitive)
-    if not existing:
-        existing = client.supabase.table('politicians')\
-            .select('*')\
-            .ilike('name', name)\
-            .execute()
-            
-        if existing.data:
-            return existing.data[0]['id']
 
-    # Check KNOWN_HISTORICAL_MAP
-    # If the name matches a known missing/historical politician, force use of that metadata
-    # This prevents creating a TMP record for someone who just hasn't been imported yet.
-    name_lower = name.lower().strip()
-    if name_lower in KNOWN_HISTORICAL_MAP:
-        hist_data = KNOWN_HISTORICAL_MAP[name_lower]
-        logger.info(f"Using known historical metadata for {name}: {hist_data['bioguide']}")
-        
-        # Check if this real bioguide already exists (failed name match?)
-        real_check = client.supabase.table('politicians').select('*').eq('bioguide_id', hist_data['bioguide']).execute()
-        if real_check.data:
-            # We found the real record by ID! Use it.
-            return real_check.data[0]['id']
-            
-        # Create new real record
-        new_pol = {
-            'name': name,  # Use scraper name, or maybe hardcoded proper name? Scraper name usually fine.
-            'bioguide_id': hist_data['bioguide'],
-            'party': hist_data['party'],
-            'state': hist_data['state'],
-            'chamber': hist_data['chamber'],
-            'updated_at': datetime.now().isoformat()
-        }
-        res = client.supabase.table('politicians').insert(new_pol).execute()
-        if res.data:
-            logger.info(f"Created historical politician: {name} ({hist_data['bioguide']})")
-            return res.data[0]['id']
-
-    # Create new politician with temp ID if no match found
-    # Generate a deterministic temp ID based on name hash if no bioguide provided
     try:
         from supabase_pagination import fetch_all_rows
 

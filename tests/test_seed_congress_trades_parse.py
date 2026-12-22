@@ -712,3 +712,21 @@ def test_parse_table_date_accepts_sept(seed) -> None:
     assert seed.parse_table_date("30 Sept | 2026") == "2026-09-30"
     assert seed.parse_table_date("8 Sept 2026") == "2026-09-08"
     assert seed.parse_table_date("6 Oct | 2026") == "2026-10-06"
+
+
+def test_preload_politician_states_fills_the_cache(seed, monkeypatch) -> None:
+    """It used to raise NameError, which dropped every trade scraped without a state."""
+    import supabase_pagination
+
+    monkeypatch.setattr(seed, "_POLITICIAN_STATE_CACHE", {})
+    monkeypatch.setattr(seed, "_POLITICIAN_CACHE_LOADED", False)
+    monkeypatch.setattr(seed, "get_supabase_client", lambda: object())
+    monkeypatch.setattr(
+        supabase_pagination,
+        "fetch_all_rows",
+        lambda *_args, **_kwargs: [{"name": "Jane Q Public", "state": "OR"}],
+    )
+
+    seed.preload_politician_states()
+
+    assert seed._POLITICIAN_STATE_CACHE == {"Jane Q Public": "OR", "Jane Public": "OR"}

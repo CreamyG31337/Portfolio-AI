@@ -140,3 +140,20 @@ def test_retry_performance_metrics_resolves(monkeypatch):
     assert len(calls["mark_resolved"]) == 1
     assert len(calls["mark_pending_retry"]) == 0
     assert len(calls["mark_abandoned"]) == 0
+
+
+def test_backfill_that_reports_failure_is_not_resolved(monkeypatch):
+    from web_dashboard.scheduler import jobs_retry
+
+    calls = _install_retry_job_stubs(monkeypatch, retry_count=0, raise_error=None)
+    monkeypatch.setattr(
+        sys.modules["scheduler.jobs_portfolio"],
+        "backfill_portfolio_prices_range",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(jobs_retry, "log_job_execution", lambda *args, **kwargs: None)
+
+    jobs_retry.process_retry_queue_job()
+
+    assert calls["mark_resolved"] == []
+    assert len(calls["mark_pending_retry"]) == 1

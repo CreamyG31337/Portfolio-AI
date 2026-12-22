@@ -1584,7 +1584,6 @@ def get_job_status(job_id: str) -> Optional[Dict[str, Any]]:
         'is_running': is_running,
         'running_since': running_since,
         'last_error': last_error,
-        'last_error': last_error,
         'recent_logs': get_job_logs(job.id, limit=5),
         'trigger_details': _get_trigger_details(job.trigger)
     }

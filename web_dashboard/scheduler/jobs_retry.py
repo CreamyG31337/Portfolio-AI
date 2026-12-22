@@ -133,7 +133,8 @@ def process_retry_queue_job() -> None:
                 # Re-run the specific job for this date/entity
                 if job_name == 'update_portfolio_prices':
                     # Retry the backfill for this specific date
-                    backfill_portfolio_prices_range(target_date, target_date)
+                    if not backfill_portfolio_prices_range(target_date, target_date):
+                        raise RuntimeError("price backfill did not complete (see backfill log)")
                     
                     # Success - mark as resolved
                     mark_resolved(job_name, target_date, entity_id, entity_type)

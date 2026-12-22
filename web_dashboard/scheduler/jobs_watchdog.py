@@ -437,7 +437,8 @@ def process_retry_queue() -> None:
             
             if job_name == 'update_portfolio_prices':
                 from scheduler.jobs_portfolio import update_portfolio_prices_job
-                update_portfolio_prices_job(target_date=target_date)
+                if not update_portfolio_prices_job(target_date=target_date):
+                    raise RuntimeError("price update did not complete (see job log)")
                 success = True
                 
             elif job_name == 'performance_metrics':

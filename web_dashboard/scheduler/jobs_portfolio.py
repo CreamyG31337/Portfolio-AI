@@ -108,6 +108,54 @@ def _ensure_securities_exist(client, ticker_currency: dict, known_securities: se
             logger.warning(f"  Could not ensure ticker {ticker} in securities: {e}")
 
 
+# How far back to look for a holding's previous snapshot price in one query.
+_CARRY_FORWARD_WINDOW_DAYS = 14
+
+
+def _fetch_snapshot_prices(client, fund_name: str, tickers: list, start: date, end: date) -> dict:
+    """Prices already stored in ``portfolio_positions`` as ``{(ticker, date): Decimal}``.
+
+    ``start`` and ``end`` are both inclusive.
+    """
+    from supabase_pagination import fetch_all_rows
+
+    prices = {}
+    for i in range(0, len(tickers), _SECURITIES_IN_CHUNK):
+        chunk = list(tickers[i:i + _SECURITIES_IN_CHUNK])
+        rows = fetch_all_rows(
+            client,
+            "portfolio_positions",
+            "ticker,price,date",
+            filters=[
+                ("fund", "eq", fund_name),
+                ("date", "gte", start.isoformat()),
+                ("date", "lt", (end + timedelta(days=1)).isoformat()),
+            ],
+            order="date",
+            order_secondary="id",
+            apply_query=lambda q, t=chunk: q.in_("ticker", t),
+        )
+        for row in rows:
+            if row.get('ticker') and row.get('price') is not None:
+                prices[(row['ticker'], date.fromisoformat(row['date'][:10]))] = Decimal(str(row['price']))
+    return prices
+
+
+def _last_snapshot_prices(client, fund_name: str, tickers: list, before: date) -> dict:
+    """Most recent stored price per ticker from the snapshots shortly before ``before``."""
+    prices = _fetch_snapshot_prices(
+        client,
+        fund_name,
+        tickers,
+        before - timedelta(days=_CARRY_FORWARD_WINDOW_DAYS),
+        before - timedelta(days=1),
+    )
+    latest = {}
+    for (ticker, _day), price in sorted(prices.items(), key=lambda item: item[0][1]):
+        latest[ticker] = price
+    return latest
+
+
 def _ticker_currency_map(positions: list) -> dict:
     """First seen currency per ticker, defaulting to USD (matches the old per-ticker loop)."""
     mapping = {}
@@ -304,11 +352,12 @@ def update_portfolio_prices_job(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     use_date_range: bool = False
-) -> None:
+) -> bool:
     """Update portfolio positions with current market prices for a specific date or date range.
     
     Args:
         target_date: Single date to update. If None, auto-determines (today or last trading day).
+            A past date is rebuilt from the trades and prices of that day.
         from_date: Start date for range (only used if use_date_range is True).
         to_date: End date for range (only used if use_date_range is True).
         use_date_range: If True, process date range from from_date to to_date instead of single target_date.
@@ -329,6 +378,10 @@ def update_portfolio_prices_job(
     - Atomic delete+insert per fund (all or nothing)
     - Skips failed tickers but continues with successful ones
     - Handles partial failures gracefully
+
+    Returns:
+        False if the update failed or could not start, True otherwise. Errors are logged,
+        not raised, so a caller tracking retries must check this.
     """
     # IMMEDIATE logging - use print() as fallback since it always works
     import sys
@@ -375,7 +428,7 @@ def update_portfolio_prices_job(
                 except Exception:
                     pass  # Don't fail if tracking fails
                 logger.warning(f"⚠️ {message}")
-                return
+                return False
         
         try:
             invalidate_dashboard_cache = False
@@ -414,7 +467,7 @@ def update_portfolio_prices_job(
                     except Exception:
                         pass
                     logger.error(f"❌ {message}")
-                    return
+                    return False
                 
                 # Warn if range is large
                 days_in_range = (to_date - from_date).days + 1
@@ -425,12 +478,14 @@ def update_portfolio_prices_job(
                 
                 # Use the optimized backfill function for date ranges
                 try:
-                    backfill_portfolio_prices_range(from_date, to_date)
+                    if not backfill_portfolio_prices_range(from_date, to_date):
+                        raise RuntimeError("backfill did not complete for every fund (see backfill log)")
                     duration_ms = int((time.time() - start_time) * 1000)
                     message = f"Updated prices for date range {from_date} to {to_date} ({days_in_range} day(s))"
                     log_job_execution(job_id, success=True, message=message, duration_ms=duration_ms)
                     mark_job_completed('update_portfolio_prices', to_date, None, [], duration_ms=duration_ms, message=message)
                     logger.info(f"✅ {message}")
+                    return True
                 except Exception as e:
                     duration_ms = int((time.time() - start_time) * 1000)
                     message = f"Error processing date range: {str(e)}"
@@ -441,7 +496,7 @@ def update_portfolio_prices_job(
                         pass
                     logger.error(f"❌ {message}", exc_info=True)
                 # Note: backfill_portfolio_prices_range manages its own lock, so we don't release here
-                return
+                return False
             
             # Single date mode (existing logic)
             # Determine if this is a manual or automatic execution
@@ -472,6 +527,19 @@ def update_portfolio_prices_job(
             market_open_minute = 30
             market_close_hour = 16
             
+            if target_date is not None and target_date > today:
+                duration_ms = int((time.time() - start_time) * 1000)
+                message = f"Target date {target_date} is in the future - skipping update"
+                log_job_execution(job_id, success=False, message=message, duration_ms=duration_ms)
+                logger.warning(f"⚠️ {message}")
+                return False
+
+            if target_date is not None and target_date < today:
+                # The live path below builds holdings from every trade to date and always
+                # writes the current session. A past day needs that day's trades and prices.
+                # This thread already holds the lock.
+                return backfill_portfolio_prices_range(target_date, target_date, skip_lock=True)
+
             # Determine time of day status
             current_time = now_et.time()
             is_before_open = current_time < dt_time(market_open_hour, market_open_minute)
@@ -505,7 +573,7 @@ def update_portfolio_prices_job(
                 
                 if target_date is None:
                     duration_ms = int((time.time() - start_time) * 1000)
-                    message = f"No trading day found in last 7 days - skipping update"
+                    message = "No trading day found in last 7 days - skipping update"
                     # Log as failed to indicate this was a skipped execution
                     log_job_execution(job_id, success=False, message=message, duration_ms=duration_ms)
                     # Also mark in database as failed with clear skipped message
@@ -515,7 +583,7 @@ def update_portfolio_prices_job(
                     except Exception:
                         pass  # Don't fail if tracking fails
                     logger.warning(f"⚠️ {message}")
-                    return
+                    return False
         
             # CRITICAL: Double-check that target_date is actually a trading day
             # This prevents the job from running on holidays/weekends even if cron triggers it
@@ -531,7 +599,7 @@ def update_portfolio_prices_job(
                 except Exception:
                     pass  # Don't fail if tracking fails
                 logger.warning(f"⚠️ {message}")
-                return
+                return False
             
             # Get all production funds from database (skip test/dev funds)
             funds_result = client.supabase.table("funds")\
@@ -551,7 +619,7 @@ def update_portfolio_prices_job(
                 except Exception:
                     pass  # Don't fail if tracking fails
                 logger.warning(f"⚠️ {message}")
-                return
+                return False
             
             # Build list of production funds with their base currency settings
             funds = [(f['name'], f.get('base_currency', 'CAD')) for f in funds_result.data]
@@ -972,29 +1040,9 @@ def update_portfolio_prices_job(
                         # date, so a missing row would hide the position from holdings entirely
                         # until the next successful fetch.
                         try:
-                            from supabase_pagination import fetch_all_rows
-
-                            prior_bound = datetime.combine(target_date, dt_time(0, 0, 0)).isoformat()
-                            failed_snapshot = list(failed_tickers)
-                            prev_rows = fetch_all_rows(
-                                client,
-                                "portfolio_positions",
-                                "ticker,price,date",
-                                filters=[
-                                    ("fund", "eq", fund_name),
-                                    ("date", "lt", prior_bound),
-                                ],
-                                order="date",
-                                order_desc=True,
-                                order_secondary="id",
-                                order_secondary_desc=True,
-                                apply_query=lambda q, t=failed_snapshot: q.in_("ticker", t),
+                            last_price_by_ticker = _last_snapshot_prices(
+                                client, fund_name, failed_tickers, target_date
                             )
-                            last_price_by_ticker = {}
-                            for row in prev_rows:
-                                t = row.get('ticker')
-                                if t and t not in last_price_by_ticker and row.get('price') is not None:
-                                    last_price_by_ticker[t] = Decimal(str(row['price']))
                             recovered = []
                             for t in list(failed_tickers):
                                 if t in last_price_by_ticker:
@@ -1183,6 +1231,7 @@ def update_portfolio_prices_job(
 
             # Mark job as completed successfully
             mark_job_completed('update_portfolio_prices', target_date, None, funds_completed, duration_ms=duration_ms, message=message)
+            return True
         
         except Exception as e:
             duration_ms = int((time.time() - start_time) * 1000)
@@ -1197,6 +1246,7 @@ def update_portfolio_prices_job(
                 mark_job_failed('update_portfolio_prices', fallback_date, None, str(e), duration_ms=duration_ms)
             except Exception as tracking_error:
                 logger.error(f"Failed to mark job as failed in database: {tracking_error}", exc_info=True)
+            return False
         finally:
             if invalidate_dashboard_cache:
                 try:
@@ -1235,6 +1285,7 @@ def update_portfolio_prices_job(
             print(f"[{__name__}] Failed to log job execution: {log_err}", file=sys.stderr, flush=True)
         if lock_acquired and not is_date_range_mode:
             _release_update_prices_lock()
+        return False
 
 
 def backfill_portfolio_prices_range(
@@ -1242,7 +1293,7 @@ def backfill_portfolio_prices_range(
     end_date: date,
     *,
     skip_lock: bool = False,
-) -> None:
+) -> bool:
     """Backfill portfolio positions for a date range efficiently.
     
     This is a batch-optimized version of update_portfolio_prices_job that:
@@ -1253,6 +1304,11 @@ def backfill_portfolio_prices_range(
     Args:
         start_date: First date to backfill (inclusive)
         end_date: Last date to backfill (inclusive)
+        skip_lock: The caller already holds the price update lock
+
+    Returns:
+        True if every fund was written, False if the run failed, could not start, or lost
+        rows for some fund. Errors are logged, not raised.
     
     Performance: O(Tickers) API calls instead of O(Days * Tickers)
     Correctness: Only includes trades up to each snapshot date
@@ -1283,7 +1339,7 @@ def backfill_portfolio_prices_range(
                 message = "Job already running - skipped (lock not acquired)"
                 log_job_execution(job_id, success=False, message=message, duration_ms=duration_ms)
                 logger.warning(f"⚠️ {message}")
-                return
+                return False
             lock_acquired = True
 
         try:
@@ -1310,7 +1366,7 @@ def backfill_portfolio_prices_range(
             
             if not funds_result.data:
                 logger.info("No production funds found")
-                return
+                return True
             
             funds = [(f['name'], f.get('base_currency', 'CAD')) for f in funds_result.data]
             logger.info(f"Processing {len(funds)} production funds")
@@ -1325,13 +1381,14 @@ def backfill_portfolio_prices_range(
             
             if not trading_days:
                 logger.info(f"No trading days in range {start_date} to {end_date}")
-                return
+                return True
             
             print(f"Backfilling {len(trading_days)} trading days: {trading_days[0]} to {trading_days[-1]}", flush=True)
             logger.info(f"Backfilling {len(trading_days)} trading days: {trading_days[0]} to {trading_days[-1]}")
             
             total_positions_created = 0
             successful_funds = []  # Track which funds completed successfully
+            funds_with_errors = set()  # Funds that raised or lost an insert chunk
             # ISSUE #1 FIX: Track per-day, per-fund success to detect partial failures
             from collections import defaultdict
             days_funds_complete = defaultdict(set)  # {date: {fund1, fund2, ...}}
@@ -1569,6 +1626,26 @@ def backfill_portfolio_prices_range(
                     if failed_tickers:
                         logger.warning(f"  Failed to fetch prices for {len(failed_tickers)} tickers: {failed_tickers}")
                     
+                    # Existing snapshots in this range are deleted and rewritten below, so a
+                    # ticker without a fetched price would lose rows that are already good.
+                    # Reuse the stored prices for those tickers.
+                    if failed_tickers:
+                        stored_prices = _fetch_snapshot_prices(
+                            client, fund_name, failed_tickers, trading_days[0], trading_days[-1]
+                        )
+                        price_cache_dict.update(stored_prices)
+
+                    # Seed the carry-forward price for tickers with none on the first day: the
+                    # fetch failed, or their market was closed (US holiday with TSX open).
+                    unpriced_first_day = [
+                        t for t in all_tickers if (t, trading_days[0]) not in price_cache_dict
+                    ]
+                    prior_prices = {}
+                    if unpriced_first_day:
+                        prior_prices = _last_snapshot_prices(
+                            client, fund_name, unpriced_first_day, trading_days[0]
+                        )
+
                     # CRITICAL: Build forward-fill lookup table for closed-market days
                     # This ensures positions aren't dropped when their market is closed
                     # For each ticker, if a day is missing, carry forward the last known price
@@ -1576,10 +1653,7 @@ def backfill_portfolio_prices_range(
                     forward_fill_count = 0
                     
                     for ticker in all_tickers:
-                        if ticker in failed_tickers:
-                            continue  # Skip tickers that completely failed
-                        
-                        last_known_price = None
+                        last_known_price = prior_prices.get(ticker)
                         for day in trading_days:  # trading_days is already sorted ascending
                             cache_key = (ticker, day)
                             if cache_key in price_cache_dict:
@@ -1636,21 +1710,26 @@ def backfill_portfolio_prices_range(
                     # the prior price instead of dropping the holding from that snapshot.
                     last_price_by_ticker = {}
 
+                    # Running positions carry over from day to day; each day only applies the
+                    # trades since the previous one (trades are loaded in date order).
+                    running_positions = defaultdict(lambda: {
+                        'shares': Decimal('0'),
+                        'cost': Decimal('0'),
+                        'currency': 'USD'
+                    })
+                    next_trade = 0
+
                     for day_idx, target_date in enumerate(trading_days, 1):
                         # Progress update every 10 days or on last day
                         if day_idx % 10 == 0 or day_idx == len(trading_days):
                             logger.info(f"    Processing day {day_idx}/{len(trading_days)}: {target_date}...")
                         # CORRECTNESS FIX: Filter trades to only those on or before target_date
-                        trades_up_to_date = [t for t in trades_with_dates if t['_parsed_date'] <= target_date]
-                        
-                        # Build running positions from filtered trades
-                        running_positions = defaultdict(lambda: {
-                            'shares': Decimal('0'),
-                            'cost': Decimal('0'),
-                            'currency': 'USD'
-                        })
-                        
-                        for trade in trades_up_to_date:
+                        while (
+                            next_trade < len(trades_with_dates)
+                            and trades_with_dates[next_trade]['_parsed_date'] <= target_date
+                        ):
+                            trade = trades_with_dates[next_trade]
+                            next_trade += 1
                             ticker = trade['ticker']
                             shares = Decimal(str(trade.get('shares', 0) or 0))
                             price = Decimal(str(trade.get('price', 0) or 0))
@@ -1698,9 +1777,6 @@ def backfill_portfolio_prices_range(
                         utc_datetime = et_datetime.astimezone(pytz.UTC)
                         
                         for ticker, holding in current_holdings.items():
-                            if ticker in failed_tickers:
-                                continue  # No price data anywhere in range - skip entirely
-
                             # OPTIMIZATION: O(1) dict lookup instead of DataFrame operations
                             current_price = price_cache_dict.get((ticker, target_date))
                             if current_price is None:
@@ -2145,6 +2221,7 @@ def backfill_portfolio_prices_range(
                         logger.warning(f"      3. Insert operations all failed")
                     
                     if failed_chunks:
+                        funds_with_errors.add(fund_name)
                         logger.error(f"  ERROR: {len(failed_chunks)} chunk(s) failed for {fund_name}")
                         for fail in failed_chunks[:5]:  # Only show first 5 to avoid spam
                             logger.error(f"    Chunk {fail['chunk_number']}: {fail['position_count']} positions")
@@ -2169,6 +2246,7 @@ def backfill_portfolio_prices_range(
                         logger.warning(f"      3. Validation queries are failing")
                 
                 except Exception as e:
+                    funds_with_errors.add(fund_name)
                     logger.error(f"  ERROR: Failed to process fund {fund_name}")
                     logger.error(f"    Error type: {type(e).__name__}")
                     logger.error(f"    Error message: {str(e)[:500]}")
@@ -2351,8 +2429,11 @@ def backfill_portfolio_prices_range(
             logger.info("=" * 80)
             
             message = f"Backfilled {total_positions_created} positions for date range {start_date} to {end_date}"
-            log_job_execution(job_id, success=True, message=message, duration_ms=duration_ms)
+            if funds_with_errors:
+                message += f" (errors in: {', '.join(sorted(funds_with_errors))})"
+            log_job_execution(job_id, success=not funds_with_errors, message=message, duration_ms=duration_ms)
             logger.info(f"Backfill job completed: {message} in {duration_ms/1000:.2f}s")
+            return not funds_with_errors
         
         except Exception as e:
             duration_ms = int((time.time() - start_time) * 1000)
@@ -2373,6 +2454,7 @@ def backfill_portfolio_prices_range(
                 mark_job_failed('backfill_portfolio_prices_range', start_date, None, str(e), duration_ms=duration_ms)
             except Exception as tracking_error:
                 logger.error(f"Failed to mark backfill job as failed in database: {tracking_error}", exc_info=True)
+            return False
         finally:
             if lock_acquired:
                 _release_update_prices_lock()
@@ -2394,4 +2476,5 @@ def backfill_portfolio_prices_range(
             print(f"[{__name__}] Failed to log job execution: {log_err}", file=sys.stderr, flush=True)
         if lock_acquired:
             _release_update_prices_lock()
+        return False
 

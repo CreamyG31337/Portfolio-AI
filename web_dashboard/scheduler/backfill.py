@@ -268,7 +268,8 @@ def startup_backfill_check() -> None:
                     logger.info(f"   Backfilling date range: {range_start} to {range_end}...")
                 
                 from scheduler.jobs import backfill_portfolio_prices_range
-                backfill_portfolio_prices_range(range_start, range_end)
+                if not backfill_portfolio_prices_range(range_start, range_end):
+                    raise RuntimeError("backfill did not complete for every fund (see backfill log)")
                 
                 # Count days in this range
                 days_in_range = (range_end - range_start).days + 1
