@@ -70,6 +70,7 @@ class TestHoldingsOptimization(unittest.TestCase):
                 eq_mock.order.return_value = order_mock # If gte skipped
                 gte_mock.order.return_value = order_mock
 
+                order_mock.order.return_value = order_mock  # tie-breaker sort on id
                 order_mock.range.return_value = range_mock
                 range_mock.execute.return_value = execute_mock
 

@@ -365,9 +365,10 @@ def _print_report(rows: Sequence[dict[str, Any]], *, top: int) -> None:
     print("-" * 78)
     for row in rows[:top]:
         flag = " !" if row["structural_rejects"] else "  "
+        median_views = f"{row['median_views']:,}" if row["median_views"] else "-"
         print(
             f"{row['query_recurrence']:>5} "
-            f"{(f"{row['median_views']:,}" if row['median_views'] else '-'):>9} "
+            f"{median_views:>9} "
             f"{row['primary_score']:>5.2f} "
             f"{row['promotion_score']:>5.2f} "
             f"{row['macro_score']:>5.2f} "

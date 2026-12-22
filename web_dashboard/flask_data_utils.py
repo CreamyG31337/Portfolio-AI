@@ -238,13 +238,24 @@ def _get_positions_as_of_date_flask_cached(
         if 'securities' in df.columns:
             # OPTIMIZATION: Use list comprehension instead of pd.json_normalize which is very slow
             sec_col = df['securities'].tolist()
-            for col in ['company_name', 'sector', 'industry', 'currency']:
+            for col in ['company_name', 'sector', 'industry']:
                 df[col] = [s.get(col) if isinstance(s, dict) else None for s in sec_col]
+            # The snapshot's own currency is what its price is in; securities only fills gaps.
+            sec_currency = pd.Series(
+                [s.get('currency') if isinstance(s, dict) else None for s in sec_col],
+                index=df.index,
+                dtype=object,
+            )
+            if 'currency' in df.columns:
+                df['currency'] = df['currency'].where(df['currency'].notna(), sec_currency)
+            else:
+                df['currency'] = sec_currency
 
-        # Keep most recent row per ticker (as of date)
+        # Keep most recent row per holding (as of date). Funds can hold the same ticker.
         if 'ticker' in df.columns and 'date' in df.columns:
-            df = df.sort_values(['ticker', 'date'], ascending=[True, False])
-            df = df.drop_duplicates(subset=['ticker'], keep='first')
+            holding_key = ['fund', 'ticker'] if 'fund' in df.columns else ['ticker']
+            df = df.sort_values('date', ascending=False).drop_duplicates(subset=holding_key)
+            df = df.sort_values(holding_key)
 
         # Filter out zero-share rows when possible
         if 'shares' in df.columns:
@@ -282,7 +293,9 @@ def get_positions_as_of_date_flask(
 ) -> pd.DataFrame:
     """Get positions as of a specific date (Flask, cached 5min, user-scoped)."""
     user_id = get_flask_cache_scope_id()
-    return _get_positions_as_of_date_flask_cached(fund, str(as_of_date), user_id=user_id)
+    # Snapshots are daily, and a time of day in the key would make every request a cache miss.
+    as_of_day = pd.Timestamp(as_of_date).strftime('%Y-%m-%d')
+    return _get_positions_as_of_date_flask_cached(fund, as_of_day, user_id=user_id)
 
 
 @cache_data(ttl=None)  # Cache forever - historical trades don't change
@@ -383,11 +396,10 @@ def get_cash_balances_flask(
     )
 
 
-# TODO(flask_cache): Audit remaining @cache_data wrappers in this module — any function
-# that reads user-scoped Supabase data must pass user_id into the cached helper so the
-# cache key cannot collide across users (same pattern as positions / trade log / cash).
+# Any function here that reads through the user's RLS client must be user-scoped: either
+# user_scoped=True, or user_id passed into the cached helper as above.
 
-@cache_data(ttl=3600)  # Cache for 1 hour - thesis changes infrequently
+@cache_data(ttl=3600, user_scoped=True)  # Cache for 1 hour - thesis changes infrequently
 def get_fund_thesis_data_flask(fund_name: str) -> Optional[Dict[str, Any]]:
     """Get thesis data for a fund from the database view (Flask version, cached 1hr)"""
     client = get_supabase_client_flask()
@@ -590,7 +602,7 @@ def _calculate_performance_metrics_flask_cached(
         return empty
 
 
-@cache_data(ttl=300, skip_cache_if=skip_cache_if_empty_dataframe)
+@cache_data(ttl=300, skip_cache_if=skip_cache_if_empty_dataframe, user_scoped=True)
 def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = None, display_currency: Optional[str] = None, _cache_version: Optional[str] = None) -> pd.DataFrame:
     """Calculate portfolio value over time (Flask version - Robust)
     
@@ -616,8 +628,6 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
             # Default to CAD if not provided
             display_currency = 'CAD'
             
-        import time
-        from datetime import datetime, timedelta, timezone
         
         # Calculate date cutoff
         cutoff_date = None
@@ -1213,7 +1223,7 @@ def fetch_dividend_log_flask(days_lookback: int = 365, fund: Optional[str] = Non
     return _fetch_dividend_log_flask_cached(days_lookback=days_lookback, fund=fund, user_id=user_id)
 
 
-@cache_data(ttl=300)
+@cache_data(ttl=300, skip_cache_if=skip_cache_if_empty_dataframe, user_scoped=True)
 def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.DataFrame:
     """Get performance data for individual holdings in a fund.
     
@@ -1385,81 +1395,28 @@ def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.Da
 
 
 @cache_data(ttl=3600)
+def _fetch_latest_rates_bulk_flask_cached(currencies: List[str], target_currency: str) -> Dict[str, float]:
+    """Cached lookup. Raises on failure so a fallback rate is never cached for an hour."""
+    from portfolio_summary_math import query_latest_fx_rates
+
+    return query_latest_fx_rates(get_supabase_client_flask(), currencies, target_currency)
+
+
 def fetch_latest_rates_bulk_flask(currencies: List[str], target_currency: str) -> Dict[str, float]:
-    """
-    Fetch latest exchange rates (Flask version).
-    """
-    if not currencies:
+    """Latest FX rates for many currencies into one target currency."""
+    unique = sorted({str(c).upper() for c in currencies if c} - {target_currency.upper()})
+    if not unique:
         return {}
-        
-    unique_currencies = list(set([str(c).upper() for c in currencies if c and str(c).upper() != target_currency.upper()]))
-    
-    if not unique_currencies:
-        return {}
-
-    client = get_supabase_client_flask()
-    if not client:
-        return {c: 1.0 for c in unique_currencies}
-        
     try:
-        from datetime import datetime, timedelta
-        thirty_days_ago = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')
-        
-        # Optimization: Select only needed columns and filter for relevant currencies
-        # We need rates where both from/to are in the set of {currencies + target}
-        relevant_currencies = list(set(unique_currencies + [target_currency.upper()]))
-
-        response = client.supabase.table('exchange_rates').select('from_currency,to_currency,timestamp,rate') \
-            .gte('timestamp', thirty_days_ago) \
-            .in_('from_currency', relevant_currencies) \
-            .in_('to_currency', relevant_currencies) \
-            .execute()
-            
-        if not response.data:
-            return {}
-            
-        latest_rates = {}
-        for row in response.data:
-            fc = row['from_currency'].upper()
-            tc = row['to_currency'].upper()
-            ts = row['timestamp']
-            r = float(row['rate'])
-            
-            key = (fc, tc)
-            if key not in latest_rates or ts > latest_rates[key][0]:
-                latest_rates[key] = (ts, r)
-                
-        result = {}
-        target = target_currency.upper()
-        
-        for curr in unique_currencies:
-            curr = curr.upper()
-            rate = None
-            
-            if (curr, target) in latest_rates:
-                rate = latest_rates[(curr, target)][1]
-            elif (target, curr) in latest_rates:
-                inv_rate = latest_rates[(target, curr)][1]
-                if inv_rate != 0:
-                    rate = 1.0 / inv_rate
-            
-            if rate is None:
-                if curr == 'USD' and target == 'CAD':
-                    result[curr] = 1.35
-                elif curr == 'CAD' and target == 'USD':
-                    result[curr] = 1.0 / 1.35
-                else:
-                    result[curr] = 1.0
-            else:
-                result[curr] = rate
-                
-        return result
+        return _fetch_latest_rates_bulk_flask_cached(unique, target_currency.upper())
     except Exception as e:
-        logger.error(f"Error in fetch_latest_rates_bulk_flask: {e}")
-        return {c: 1.0 for c in unique_currencies}
+        from portfolio_summary_math import fallback_fx_rates
+
+        logger.error("Error in fetch_latest_rates_bulk_flask, using fallback rates: %s", e)
+        return fallback_fx_rates(unique, target_currency)
 
 
-@cache_data(ttl=300)
+@cache_data(ttl=300, user_scoped=True)
 def get_investor_count_flask(fund: Optional[str] = None) -> int:
     """Count investors for dashboard metrics.
 
@@ -1498,7 +1455,7 @@ def get_investor_count_flask(fund: Optional[str] = None) -> int:
         return 0
 
 
-@cache_data(ttl=3600)  # Cache for 1 hour, start date rarely changes
+@cache_data(ttl=3600, user_scoped=True)  # Cache for 1 hour, start date rarely changes
 def get_portfolio_start_date_flask(fund: Optional[str] = None) -> Optional[str]:
     """Get the date of the very first trade (efficiently)"""
     client = get_supabase_client_flask()
@@ -1522,7 +1479,7 @@ def get_portfolio_start_date_flask(fund: Optional[str] = None) -> Optional[str]:
         return None
 
 
-@cache_data(ttl=300)
+@cache_data(ttl=300, user_scoped=True)
 def get_first_trade_dates_flask(fund: Optional[str] = None) -> Dict[str, datetime]:
     """Get first trade dates (Flask version)"""
     client = get_supabase_client_flask()

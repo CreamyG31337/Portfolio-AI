@@ -21,7 +21,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 from auth import require_auth
 from supabase_client import SupabaseClient
 from flask_auth_utils import get_user_email_flask, get_supabase_access_token
-from flask_cache_utils import cache_resource, cache_data
+from flask_cache_utils import cache_data
 from cache_version import get_cache_version
 from auth import is_admin
 from market_data.data_fetcher import MarketDataFetcher
@@ -32,10 +32,8 @@ logger = logging.getLogger('signals')
 
 signals_bp = Blueprint('signals', __name__)
 
-# Cached database clients
-@cache_resource
 def get_supabase_client():
-    """Get Supabase client instance with role-based access"""
+    """Get Supabase client with role-based access. Per request: never share one between users."""
     try:
         # Admins use service_role to see all funds
         if is_admin():
@@ -53,10 +51,10 @@ def get_supabase_client():
         return None
 
 # Cached helper functions
-@cache_data(ttl=300)
+@cache_data(ttl=300, skip_cache_if=lambda signals: not signals, user_scoped=True)
 def get_cached_watchlist_signals(
     _supabase_client,
-    _refresh_key: int = 0,
+    refresh_key: int = 0,
     _cache_version: str = ""
 ) -> List[Dict[str, Any]]:
     """Get signals for all watchlist tickers (cached)"""

@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 # Cache version file location (in web_dashboard directory)
 VERSION_FILE = Path(__file__).parent / ".cache_version"
 
+# Used until the first bump when BUILD_TIMESTAMP is unset. Fixed at import: a version that
+# moved with the clock would give every call a new cache key.
+_PROCESS_VERSION = datetime.now().strftime("%Y%m%d_%H%M%S")
+
 
 def get_cache_version() -> str:
     """Get current cache version from file.
@@ -47,8 +51,8 @@ def get_cache_version() -> str:
     except Exception as e:
         logger.debug(f"Could not read cache version file: {e}")
     
-    # Fallback to BUILD_TIMESTAMP (deployment time) or current time
-    return os.getenv("BUILD_TIMESTAMP", datetime.now().strftime("%Y%m%d_%H%M%S"))
+    # Fallback to BUILD_TIMESTAMP (deployment time) or process start time
+    return os.getenv("BUILD_TIMESTAMP", _PROCESS_VERSION)
 
 
 def bump_cache_version() -> None:

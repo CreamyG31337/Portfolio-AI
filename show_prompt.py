@@ -16,6 +16,9 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 import sys
+import logging
+
+logger = logging.getLogger(__name__)
 
 # Colorama imports for terminal coloring
 try:

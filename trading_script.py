@@ -878,7 +878,6 @@ def switch_repository_workflow() -> None:
             if choice == '1':
                 print_info("Switching to CSV repository...")
                 import subprocess
-                import sys
                 result = subprocess.run([sys.executable, "simple_repository_switch.py", "csv"],
                                       capture_output=True, text=True)
                 if result.returncode == 0:
@@ -899,7 +898,6 @@ def switch_repository_workflow() -> None:
                     return
 
                 import subprocess
-                import sys
                 result = subprocess.run([sys.executable, "simple_repository_switch.py", "supabase"],
                                       capture_output=True, text=True)
                 if result.returncode == 0:
@@ -2325,7 +2323,6 @@ def run_portfolio_workflow(args: argparse.Namespace, settings: Settings, reposit
                 print_info("Rebuilding portfolio from trade log...")
                 # Import and run the rebuild script
                 import subprocess
-                import sys
                 from pathlib import Path
 
                 # Get the data directory from settings

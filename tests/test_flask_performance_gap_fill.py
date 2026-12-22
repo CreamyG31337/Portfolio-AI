@@ -175,7 +175,7 @@ def test_performance_metrics_gap_is_filled_from_positions():
 
 def test_trailing_session_included_on_us_only_holiday():
     """When US markets are closed but TSX is open, include the session from positions."""
-    from datetime import datetime, timezone
+    from datetime import datetime
     from zoneinfo import ZoneInfo
 
     last_session = date(2026, 7, 2)
@@ -214,7 +214,8 @@ def test_trailing_session_included_on_us_only_holiday():
             tz_key = getattr(tz, "key", str(tz))
             if "Toronto" in tz_key:
                 return toronto_now
-        return datetime.now(timezone.utc)
+            return toronto_now.astimezone(tz)
+        return toronto_now.replace(tzinfo=None)
 
     with patch(
         "flask_data_utils.get_supabase_client_flask",
@@ -249,8 +250,7 @@ def test_trailing_session_included_on_us_only_holiday():
 
 def test_suspect_performance_metrics_replaced_from_positions():
     """Bad performance_metrics rows are replaced when positions disagree >15%."""
-    good_day = date(2026, 6, 18)
-    bad_day = date(2026, 6, 19)
+    good_day, bad_day, _ = _recent_trading_triple()
 
     table_rows = {
         "performance_metrics": [

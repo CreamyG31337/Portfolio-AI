@@ -42,6 +42,7 @@ if result:
             print(f"  [{i}] '{char}' (space)" if char == ' ' else f"  [{i}] '{char}' (tab)")
         else:
             print(f"  [{i}] '{char}'")
-    print(f"\nFirst line starts with whitespace: {first_line and first_line[0] in ' \t'}")
+    starts_with_space = bool(first_line) and first_line[0] in " \t"
+    print(f"\nFirst line starts with whitespace: {starts_with_space}")
 else:
     print("No Bright Minds article found")

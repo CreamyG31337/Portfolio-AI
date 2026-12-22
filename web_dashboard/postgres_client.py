@@ -6,6 +6,7 @@ Handles research articles storage with connection pooling
 
 import os
 import logging
+import threading
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 from env_loader import load_project_dotenv
@@ -28,7 +29,9 @@ logger = logging.getLogger(__name__)
 class PostgresClient:
     """Client for interacting with local Postgres database"""
     
-    _connection_pool: Optional[pool.SimpleConnectionPool] = None
+    # Threaded: the pool is shared by Flask request threads and scheduler jobs.
+    _connection_pool: Optional[pool.ThreadedConnectionPool] = None
+    _pool_lock = threading.Lock()
     _min_connections = 1
     _max_connections = 5
     
@@ -48,9 +51,15 @@ class PostgresClient:
             self._create_connection_pool()
     
     def _create_connection_pool(self) -> None:
-        """Create connection pool for database connections"""
+        """Create the shared connection pool unless another thread already did"""
+        with PostgresClient._pool_lock:
+            if PostgresClient._connection_pool is None:
+                self._open_connection_pool()
+
+    def _open_connection_pool(self) -> None:
+        """Open the shared pool. Caller holds ``_pool_lock``."""
         try:
-            PostgresClient._connection_pool = psycopg2.pool.SimpleConnectionPool(
+            PostgresClient._connection_pool = psycopg2.pool.ThreadedConnectionPool(
                 PostgresClient._min_connections,
                 PostgresClient._max_connections,
                 self.database_url
@@ -110,8 +119,12 @@ class PostgresClient:
             yield conn
             conn.commit()
         except Exception as e:
-            conn.rollback()
             logger.error(f"Database error: {e}")
+            try:
+                conn.rollback()
+            except psycopg2.Error as rollback_error:
+                # A dropped connection cannot roll back; don't let that hide the real error.
+                logger.debug(f"Rollback failed: {rollback_error}")
             raise
         finally:
             PostgresClient._connection_pool.putconn(conn)

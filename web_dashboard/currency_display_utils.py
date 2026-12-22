@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Optional
 
 from dashboard_data_clients import get_user_scoped_supabase_client
@@ -92,85 +92,22 @@ def convert_to_display_currency(
 
 
 @cache_data(ttl=3600)
+def _fetch_latest_rates_bulk_cached(currencies: List[str], target_currency: str) -> Dict[str, float]:
+    """Cached lookup. Raises on failure so a fallback rate is never cached for an hour."""
+    from portfolio_summary_math import query_latest_fx_rates
+
+    return query_latest_fx_rates(get_user_scoped_supabase_client(), currencies, target_currency)
+
+
 def fetch_latest_rates_bulk(currencies: List[str], target_currency: str) -> Dict[str, float]:
-    """Latest FX rates for many currencies → one target currency."""
-    if not currencies:
+    """Latest FX rates for many currencies into one target currency."""
+    unique = sorted({str(c).upper() for c in currencies if c} - {target_currency.upper()})
+    if not unique:
         return {}
-
-    unique_currencies = list(
-        {
-            str(c).upper()
-            for c in currencies
-            if c and str(c).upper() != target_currency.upper()
-        }
-    )
-
-    if not unique_currencies:
-        return {}
-
-    client = get_user_scoped_supabase_client()
-    if not client:
-        return {c: 1.0 for c in unique_currencies}
-
     try:
-        thirty_days_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-        relevant = list(set(unique_currencies + [target_currency.upper()]))
-
-        response = (
-            client.supabase.table("exchange_rates")
-            .select("from_currency,to_currency,timestamp,rate")
-            .gte("timestamp", thirty_days_ago)
-            .in_("from_currency", relevant)
-            .in_("to_currency", relevant)
-            .execute()
-        )
-
-        if not response.data:
-            return {}
-
-        latest_rates: Dict[tuple[str, str], tuple[str, float]] = {}
-        for row in response.data:
-            fc = row["from_currency"].upper()
-            tc = row["to_currency"].upper()
-            ts = row["timestamp"]
-            r = float(row["rate"])
-            key = (fc, tc)
-            if key not in latest_rates or ts > latest_rates[key][0]:
-                latest_rates[key] = (ts, r)
-
-        result: Dict[str, float] = {}
-        target = target_currency.upper()
-
-        for curr in unique_currencies:
-            curr = curr.upper()
-            rate: Optional[float] = None
-
-            if (curr, target) in latest_rates:
-                rate = latest_rates[(curr, target)][1]
-            elif (target, curr) in latest_rates:
-                inv_rate = latest_rates[(target, curr)][1]
-                if inv_rate != 0:
-                    rate = 1.0 / inv_rate
-
-            if rate is None:
-                if curr == "USD" and target == "CAD":
-                    result[curr] = 1.35
-                elif curr == "CAD" and target == "USD":
-                    result[curr] = 1.0 / 1.35
-                else:
-                    result[curr] = 1.0
-            else:
-                result[curr] = rate
-
-        return result
+        return _fetch_latest_rates_bulk_cached(unique, target_currency.upper())
     except Exception as e:
-        logger.error("Error in fetch_latest_rates_bulk: %s", e)
-        res: Dict[str, float] = {}
-        for c in unique_currencies:
-            if c == "USD" and target_currency == "CAD":
-                res[c] = 1.35
-            elif c == "CAD" and target_currency == "USD":
-                res[c] = 1.0 / 1.35
-            else:
-                res[c] = 1.0
-        return res
+        from portfolio_summary_math import fallback_fx_rates
+
+        logger.error("Error in fetch_latest_rates_bulk, using fallback rates: %s", e)
+        return fallback_fx_rates(unique, target_currency)

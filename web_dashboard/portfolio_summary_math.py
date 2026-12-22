@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import logging
+from typing import Any, Dict
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def compute_core_summary_metrics(
@@ -74,72 +77,70 @@ def compute_core_summary_metrics(
     }
 
 
+def fallback_fx_rates(currencies: list[str], target_currency: str) -> Dict[str, float]:
+    """Approximate rates for when the database has none (never 1.0 for USD/CAD)."""
+    target = target_currency.upper()
+    static = {("USD", "CAD"): 1.35, ("CAD", "USD"): 1.0 / 1.35}
+    unique = {str(c).upper() for c in currencies if c} - {target}
+    return {curr: static.get((curr, target), 1.0) for curr in unique}
+
+
+def query_latest_fx_rates(
+    client: Any,
+    currencies: list[str],
+    target_currency: str,
+) -> Dict[str, float]:
+    """Latest stored FX rates into ``target_currency`` (direct, else inverse, else fallback).
+
+    Raises when nothing can be read, so callers that cache do not store a fallback.
+    """
+    target = target_currency.upper()
+    result = fallback_fx_rates(currencies, target)
+    if not result:
+        return {}
+    if not client:
+        raise RuntimeError("No Supabase client available for exchange rates")
+
+    from datetime import datetime, timedelta, timezone
+
+    thirty_days_ago = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    relevant_currencies = [*result, target]
+    response = (
+        client.supabase.table("exchange_rates")
+        .select("from_currency,to_currency,timestamp,rate")
+        .gte("timestamp", thirty_days_ago)
+        .in_("from_currency", relevant_currencies)
+        .in_("to_currency", relevant_currencies)
+        .execute()
+    )
+    if not response.data:
+        raise RuntimeError(f"No exchange rates to {target} stored in the last 30 days")
+
+    latest_rates: Dict[tuple[str, str], tuple[Any, float]] = {}
+    for row in response.data:
+        key = (row["from_currency"].upper(), row["to_currency"].upper())
+        ts = row["timestamp"]
+        if key not in latest_rates or ts > latest_rates[key][0]:
+            latest_rates[key] = (ts, float(row["rate"]))
+
+    for curr in result:
+        direct = latest_rates.get((curr, target))
+        inverse = latest_rates.get((target, curr))
+        if direct:
+            result[curr] = direct[1]
+        elif inverse and inverse[1] != 0:
+            result[curr] = 1.0 / inverse[1]
+    return result
+
+
 def fetch_latest_rates_bulk_with_client(
     client: Any,
     currencies: list[str],
     target_currency: str,
 ) -> Dict[str, float]:
-    """Same logic as ``fetch_latest_rates_bulk_flask`` but accepts any Supabase client wrapper."""
-    if not currencies:
-        return {}
-
-    unique_currencies = list(
-        set([str(c).upper() for c in currencies if c and str(c).upper() != target_currency.upper()])
-    )
-    if not unique_currencies:
-        return {}
-
+    """Latest FX rates using any Supabase client wrapper; approximate rates on failure."""
     try:
-        from datetime import datetime, timedelta
-
-        thirty_days_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-        relevant_currencies = list(set(unique_currencies + [target_currency.upper()]))
-
-        response = (
-            client.supabase.table("exchange_rates")
-            .select("from_currency,to_currency,timestamp,rate")
-            .gte("timestamp", thirty_days_ago)
-            .in_("from_currency", relevant_currencies)
-            .in_("to_currency", relevant_currencies)
-            .execute()
-        )
-
-        if not response.data:
-            return {}
-
-        latest_rates: Dict[tuple[str, str], tuple[Any, float]] = {}
-        for row in response.data:
-            fc = row["from_currency"].upper()
-            tc = row["to_currency"].upper()
-            ts = row["timestamp"]
-            r = float(row["rate"])
-            key = (fc, tc)
-            if key not in latest_rates or ts > latest_rates[key][0]:
-                latest_rates[key] = (ts, r)
-
-        result: Dict[str, float] = {}
-        target = target_currency.upper()
-
-        for curr in unique_currencies:
-            curr = curr.upper()
-            rate: Optional[float] = None
-            if (curr, target) in latest_rates:
-                rate = latest_rates[(curr, target)][1]
-            elif (target, curr) in latest_rates:
-                inv_rate = latest_rates[(target, curr)][1]
-                if inv_rate != 0:
-                    rate = 1.0 / inv_rate
-
-            if rate is None:
-                if curr == "USD" and target == "CAD":
-                    result[curr] = 1.35
-                elif curr == "CAD" and target == "USD":
-                    result[curr] = 1.0 / 1.35
-                else:
-                    result[curr] = 1.0
-            else:
-                result[curr] = rate
-
-        return result
-    except Exception:
-        return {c: 1.0 for c in unique_currencies}
+        return query_latest_fx_rates(client, currencies, target_currency)
+    except Exception as e:
+        logger.warning("Using fallback exchange rates to %s: %s", target_currency, e)
+        return fallback_fx_rates(currencies, target_currency)

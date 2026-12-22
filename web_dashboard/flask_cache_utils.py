@@ -27,12 +27,14 @@ Features:
 """
 
 import hashlib
+import inspect
 import json
 import logging
+import threading
 from datetime import datetime, timedelta
 from functools import wraps
 from typing import Any, Callable, Optional, Dict
-from flask import current_app, has_app_context
+from flask import current_app, has_app_context, has_request_context
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +225,34 @@ def skip_cache_if_empty_dataframe(result: Any) -> bool:
     return isinstance(result, pd.DataFrame) and result.empty
 
 
+def _bind_cache_key_args(signature: inspect.Signature, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """Drop ``_``-prefixed parameters from a call before it becomes a cache key.
+
+    ``_make_cache_key`` only filters keyword arguments. A database client passed
+    positionally as ``_supabase_client`` would otherwise be keyed by its memory address,
+    which is new on every request, so the cache would never hit.
+    """
+    kept_args = []
+    params = list(signature.parameters.values())
+    for index, value in enumerate(args):
+        param = params[index] if index < len(params) else None
+        named = param is not None and param.kind is not inspect.Parameter.VAR_POSITIONAL
+        if named and param.name.startswith('_'):
+            continue
+        kept_args.append(value)
+    kept_kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
+    return tuple(kept_args), kept_kwargs
+
+
+def _get_user_scope() -> str:
+    """Cache key segment identifying whose data (RLS) this request can see."""
+    if not has_request_context():
+        return "no-request"
+    from flask_auth_utils import get_flask_cache_scope_id
+
+    return get_flask_cache_scope_id()
+
+
 def _get_cache_ttl() -> int:
     """Get cache TTL based on market hours."""
     from dashboard_constants import get_cache_ttl
@@ -235,6 +265,7 @@ def cache_data(
     show_spinner: bool = False,
     use_market_hours: bool = False,
     skip_cache_if: Optional[Callable[[Any], bool]] = None,
+    user_scoped: bool = False,
 ):
     """
     Decorator for caching function results (similar to @st.cache_data).
@@ -245,6 +276,11 @@ def cache_data(
         show_spinner: Not used in Flask (no UI spinner), kept for API compatibility.
         use_market_hours: If True, use market-hours-aware TTL (300s during market hours, 3600s outside).
         skip_cache_if: If set, results for which this callable returns True are not stored in cache.
+        user_scoped: If True, the signed-in (and impersonated) user is part of the cache key.
+             Required for anything read through a user's RLS-restricted client.
+
+    Parameters whose names start with ``_`` never take part in the cache key. Use that for
+    database clients, and set ``user_scoped`` if what the client may read depends on the user.
     
     Usage:
         @cache_data(ttl=300)  # Cache for 5 minutes (static)
@@ -256,6 +292,14 @@ def cache_data(
             return fetch_portfolio(fund)
     """
     def decorator(func: Callable) -> Callable:
+        signature = inspect.signature(func)
+
+        def build_key(args: tuple, kwargs: dict, cache_version: Optional[str]) -> str:
+            key_args, key_kwargs = _bind_cache_key_args(signature, args, kwargs)
+            if user_scoped:
+                key_kwargs['user scope'] = _get_user_scope()
+            return _make_cache_key(func.__name__, key_args, key_kwargs, cache_version)
+
         @wraps(func)
         def wrapper(*args, **kwargs):
             # Extract cache_version from kwargs if present (for manual invalidation)
@@ -268,7 +312,7 @@ def cache_data(
                 effective_ttl = ttl
             
             # Generate cache key
-            cache_key = _make_cache_key(func.__name__, args, kwargs, cache_version)
+            cache_key = build_key(args, kwargs, cache_version)
             
             # Try to get from cache
             cache = _get_cache()
@@ -304,7 +348,7 @@ def cache_data(
         def clear_cache(*args, **kwargs):
             """Clear cache for this function with specific arguments."""
             cache_version = kwargs.pop('_cache_version', None)
-            cache_key = _make_cache_key(func.__name__, args, kwargs, cache_version)
+            cache_key = build_key(args, kwargs, cache_version)
             cache = _get_cache()
             cache.delete(cache_key)
         
@@ -324,7 +368,8 @@ def cache_data(
 def cache_resource(func: Optional[Callable] = None):
     """
     Decorator for caching resources (similar to @st.cache_resource).
-    Resources are cached for the application lifetime (no TTL).
+    Resources are cached for the application lifetime (no TTL) and shared by all requests,
+    so never use this for a client that carries one user's token or role.
     
     Usage:
         @cache_resource
@@ -342,57 +387,42 @@ def cache_resource(func: Optional[Callable] = None):
         return _cache_resource_impl(func)
 
 def _cache_resource_impl(func: Callable) -> Callable:
-    """Internal implementation of cache_resource decorator."""
+    """Internal implementation of cache_resource decorator.
+
+    Resources live in a plain per-process dict, not in the Flask cache: that backend pickles
+    values, and database clients cannot be pickled, so they were silently rebuilt on every
+    call. ``None`` is never stored, so a failed connection is retried on the next call.
+    """
+    resources: Dict[tuple, Any] = {}
+    lock = threading.Lock()
+
+    def build_key(args: tuple, kwargs: dict) -> tuple:
+        return args, tuple(sorted(kwargs.items()))
+
     @wraps(func)
     def wrapper(*args, **kwargs):
-        # Extract cache_version from kwargs if present
-        cache_version = kwargs.pop('_cache_version', None)
-        
-        # Generate cache key
-        cache_key = _make_cache_key(func.__name__, args, kwargs, cache_version)
-        
-        # Try to get from cache
-        cache = _get_cache()
-        try:
-            cached_value = cache.get(cache_key)
-        except Exception as cache_error:
-            logger.warning(f"Cache get error for {func.__name__}: {cache_error}", exc_info=True)
-            cached_value = None
-        
-        if cached_value is not None:
-            logger.debug(f"Resource cache hit for {func.__name__} with key {cache_key[:16]}...")
-            return cached_value
-        
-        # Cache miss - execute function
-        logger.debug(f"Resource cache miss for {func.__name__} with key {cache_key[:16]}...")
-        result = func(*args, **kwargs)
-        
-        # Store in cache without TTL (cached forever until manually cleared)
-        # Flask-Caching: timeout=None means no expiration
-        try:
-            cache.set(cache_key, result, timeout=None)
-        except Exception as cache_error:
-            logger.warning(f"Cache set error for {func.__name__}: {cache_error}", exc_info=True)
-            # Continue without caching if cache.set fails
-        
-        return result
-    
-    # Add cache clearing methods
+        key = build_key(args, kwargs)
+        with lock:
+            resource = resources.get(key)
+            if resource is None:
+                resource = func(*args, **kwargs)
+                if resource is not None:
+                    resources[key] = resource
+            return resource
+
     def clear_cache(*args, **kwargs):
-        """Clear cache for this resource with specific arguments."""
-        cache_version = kwargs.pop('_cache_version', None)
-        cache_key = _make_cache_key(func.__name__, args, kwargs, cache_version)
-        cache = _get_cache()
-        cache.delete(cache_key)
-    
+        """Drop the resource built with these arguments."""
+        with lock:
+            resources.pop(build_key(args, kwargs), None)
+
     def clear_all_cache():
-        """Clear all cache entries for this resource."""
-        cache = _get_cache()
-        cache.clear()
-    
+        """Drop every resource built by this function."""
+        with lock:
+            resources.clear()
+
     wrapper.clear_cache = clear_cache
     wrapper.clear_all_cache = clear_all_cache
-    
+
     return wrapper
 
 

@@ -167,6 +167,15 @@ def inject_glossary():
         return {'GLOSSARY': {}}
 
 
+def _redirect_without_fund_param():
+    """Redirect to the current page with ``?fund=`` removed."""
+    args = request.args.to_dict(flat=False)
+    args.pop("fund", None)
+    query = urlencode(args, doseq=True)
+    target = request.path + (f"?{query}" if query else "")
+    return redirect(target, code=302)
+
+
 @app.before_request
 def validate_fund_query_param():
     """Validate ?fund= on page requests and strip invalid values."""
@@ -211,13 +220,6 @@ def validate_fund_query_param():
             path
         )
         return _redirect_without_fund_param()
-
-    def _redirect_without_fund_param():
-        args = request.args.to_dict(flat=False)
-        args.pop("fund", None)
-        query = urlencode(args, doseq=True)
-        target = request.path + (f"?{query}" if query else "")
-        return redirect(target, code=302)
 
 # Add Security Headers
 @app.after_request
@@ -3753,6 +3755,8 @@ def api_ticker_list():
         with_names = request.args.get('with_names', '').lower() in ('1', 'true')
         if with_names and tickers:
             try:
+                from cache_version import get_cache_version
+
                 supabase_client = SupabaseClient()
                 cache_version = get_cache_version()
                 names_map = get_company_names_map_cached(
@@ -4681,7 +4685,7 @@ def get_postgres_client_congress():
         logger.warning(f"PostgreSQL not available (AI analysis disabled): {e}")
         return None
 
-@cache_data(ttl=3600)
+@cache_data(ttl=3600, skip_cache_if=lambda values: not values)
 def get_unique_tickers_congress(_supabase_client, refresh_key: int, _cache_version: Optional[str] = None) -> List[str]:
     """Get all unique tickers from congress_trades table (cached 1 hour).
 
@@ -4699,7 +4703,7 @@ def get_unique_tickers_congress(_supabase_client, refresh_key: int, _cache_versi
         _supabase_client, 'congress_trades_enriched', 'ticker'
     )
 
-@cache_data(ttl=3600)
+@cache_data(ttl=3600, skip_cache_if=lambda values: not values)
 def get_unique_politicians_congress(_supabase_client, refresh_key: int, _cache_version: Optional[str] = None) -> List[str]:
     """Get all unique politicians from congress_trades table (cached 1 hour).
 
@@ -4717,7 +4721,7 @@ def get_unique_politicians_congress(_supabase_client, refresh_key: int, _cache_v
         _supabase_client, 'congress_trades_enriched', 'politician'
     )
 
-@cache_data(ttl=60)
+@cache_data(ttl=60, skip_cache_if=lambda analysis: not analysis)
 def get_analysis_data_congress(_postgres_client, refresh_key: int) -> Dict[int, Dict[str, Any]]:
     """Get AI analysis data from PostgreSQL (cached 60s)"""
     if _postgres_client is None:
@@ -4739,7 +4743,7 @@ def get_analysis_data_congress(_postgres_client, refresh_key: int) -> Dict[int, 
         logger.error(f"Error fetching analysis data: {e}")
         return {}
 
-@cache_data(ttl=21600)
+@cache_data(ttl=900, skip_cache_if=lambda page: not page["total"])
 def get_congress_trades_cached(
     _supabase_client,
     refresh_key: int,
@@ -4759,7 +4763,7 @@ def get_congress_trades_cached(
     limit: int = 100,
     offset: int = 0
 ) -> Dict[str, Any]:
-    """Get congress trades with filters and pagination (cached 6 hours).
+    """Get congress trades with filters and pagination (cached 15 minutes).
     
     Returns a dict with:
         - trades: List of trade records for the requested page
@@ -4930,9 +4934,9 @@ def get_congress_trades_cached(
         logger.error(f"Error fetching congress trades: {e}", exc_info=True)
         return {"trades": [], "total": 0, "has_more": False}
 
-@cache_data(ttl=86400)  # Cache for 24 hours - company names don't change often
+@cache_data(ttl=3600, skip_cache_if=lambda names: not names)
 def get_company_names_map_cached(_supabase_client, tickers_tuple: tuple, _cache_version: Optional[str] = None) -> Dict[str, str]:
-    """Batch fetch company names from securities table (cached 24 hours)
+    """Batch fetch company names from securities table (cached 1 hour)
 
     Bolt Optimization: Uses ThreadPoolExecutor to fetch batches in parallel.
     """
@@ -5245,7 +5249,7 @@ def api_congress_trades_data():
         unique_ticker_list = list(set([t.get('ticker') for t in trades if t.get('ticker')]))
         cache_version = get_cache_version()
         # Fetch company names in parallel batches using cached function
-        company_names_map = get_company_names_map_cached(supabase_client, tuple(unique_ticker_list), cache_version)
+        company_names_map = get_company_names_map_cached(supabase_client, tuple(sorted(unique_ticker_list)), cache_version)
 
         # Format trades data
         formatted_trades = []
@@ -5324,7 +5328,7 @@ def api_congress_trades_data():
         return jsonify({"error": "An error occurred while fetching congress trades data. Please check the logs."}), 500
 
 
-@cache_data(ttl=300)
+@cache_data(ttl=300, skip_cache_if=lambda stats: not stats.get("total_trades"))
 def _get_congress_trades_stats_cached(
     _supabase_client,
     _postgres_client,
@@ -6113,7 +6117,7 @@ The confidence_score (0.0-1.0) indicates how certain you are about the conflict_
 # Insider Trades Routes (Flask v2)
 # ============================================================================
 
-@cache_data(ttl=3600)
+@cache_data(ttl=3600, skip_cache_if=lambda values: not values)
 def get_unique_tickers_insider(
     _supabase_client, refresh_key: int, _cache_version: Optional[str] = None
 ) -> List[str]:
@@ -6220,7 +6224,7 @@ def normalize_insider_name(name: Optional[str]) -> Optional[str]:
     return " ".join(normalized_tokens)
 
 
-@cache_data(ttl=3600)
+@cache_data(ttl=3600, skip_cache_if=lambda values: not values)
 def get_unique_insider_names(
     _supabase_client, refresh_key: int, _cache_version: Optional[str] = None
 ) -> List[str]:
@@ -6304,7 +6308,7 @@ def get_last_job_success_timestamp(
     return None
 
 
-@cache_data(ttl=21600)
+@cache_data(ttl=900, skip_cache_if=lambda page: not page["total"])
 def get_insider_trades_cached(
     _supabase_client,
     refresh_key: int,
@@ -6319,7 +6323,7 @@ def get_insider_trades_cached(
     offset: int = 0,
     _cache_version: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Get insider trades with filters and pagination (cached 6 hours).
+    """Get insider trades with filters and pagination (cached 15 minutes).
     
     Returns a dict with:
         - trades: List of trade records for the requested page

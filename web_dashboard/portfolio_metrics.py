@@ -76,7 +76,7 @@ def _get_cash_balances(fund: str) -> Dict[str, float]:
 
 
 
-@cache_data(ttl=None)  # Cache forever - historical data doesn't change
+@cache_data(ttl=None, user_scoped=True)  # Cache forever - historical data doesn't change
 def get_historical_fund_values(fund: str, dates: List[datetime], _cache_version: str = CACHE_VERSION) -> Dict[str, float]:
     """Get historical fund values for specific dates.
     

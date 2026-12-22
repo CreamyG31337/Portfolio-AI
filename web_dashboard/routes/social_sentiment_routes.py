@@ -52,9 +52,8 @@ def get_postgres_client():
         logger.error(f"Failed to initialize PostgresClient: {e}")
         return None
 
-@cache_resource
 def get_supabase_client():
-    """Get Supabase client instance with role-based access"""
+    """Get Supabase client with role-based access. Per request: never share one between users."""
     try:
         # Admins use service_role to see all funds
         if is_admin():
@@ -115,11 +114,11 @@ def get_sentiment_color(label: Optional[str]) -> str:
     return color_map.get(label_upper, "gray")
 
 # Cached data fetching functions
-@cache_data(ttl=60)
+@cache_data(ttl=60, skip_cache_if=lambda rows: not rows, user_scoped=True)
 def get_cached_dynamic_watchlist(
     _supabase_client,
     _postgres_client,
-    _refresh_key: int = 0,
+    refresh_key: int = 0,
     _cache_version: str = ""
 ) -> List[Dict[str, Any]]:
     """Get dynamic watchlist tickers from multiple sources (cached)"""
@@ -303,10 +302,10 @@ def get_cached_dynamic_watchlist(
         logger.error(f"Error fetching dynamic watchlist: {e}", exc_info=True)
         return []
 
-@cache_data(ttl=60)
+@cache_data(ttl=60, skip_cache_if=lambda rows: not rows)
 def get_cached_extreme_alerts(
     _client,
-    _refresh_key: int = 0,
+    refresh_key: int = 0,
     _cache_version: str = ""
 ) -> List[Dict[str, Any]]:
     """Get EUPHORIC or FEARFUL sentiment alerts from last 24 hours (cached)"""
@@ -325,10 +324,10 @@ def get_cached_extreme_alerts(
         logger.error(f"Error fetching extreme sentiment alerts: {e}", exc_info=True)
         return []
 
-@cache_data(ttl=60)
+@cache_data(ttl=60, skip_cache_if=lambda rows: not rows)
 def get_cached_ai_analyses(
     _client,
-    _refresh_key: int = 0
+    refresh_key: int = 0
 ) -> List[Dict[str, Any]]:
     """Get latest AI sentiment analyses from research database (cached)"""
     try:
@@ -346,10 +345,10 @@ def get_cached_ai_analyses(
         logger.error(f"Error fetching AI analyses: {e}", exc_info=True)
         return []
 
-@cache_data(ttl=60)
+@cache_data(ttl=60, skip_cache_if=lambda rows: not rows)
 def get_cached_latest_sentiment(
     _client,
-    _refresh_key: int = 0,
+    refresh_key: int = 0,
     _cache_version: str = ""
 ) -> List[Dict[str, Any]]:
     """Get the most recent sentiment metric for each ticker/platform combination (cached)"""

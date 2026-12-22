@@ -950,51 +950,6 @@ def set_user_selected_fund(fund: str) -> bool:
     return set_user_preference('selected_fund', fund)
 
 
-def apply_user_theme() -> None:
-    """Apply user's theme preference using CSS injection.
-    
-    Call this early in each page to override browser dark mode detection.
-    Works in Streamlit context only (Flask templates handle theme differently).
-    """
-    if not STREAMLIT_AVAILABLE or st is None:
-        return  # Only works in Streamlit
-    
-    theme = get_user_theme()
-    
-    if theme == 'system':
-        # Let the system handle it - no override needed
-        return
-    
-    if theme == 'dark':
-        # Force dark mode - just set color-scheme, let Streamlit handle the rest
-        st.markdown("""
-        <style>
-            :root {
-                color-scheme: dark;
-            }
-        </style>
-        """, unsafe_allow_html=True)
-    
-    elif theme == 'light':
-        # Force light mode - override Streamlit's dark mode detection
-        st.markdown("""
-        <style>
-            :root {
-                color-scheme: light;
-            }
-            /* Override Streamlit's dark mode when OS is dark but user wants light */
-            [data-testid="stAppViewContainer"],
-            [data-testid="stSidebar"],
-            [data-testid="stHeader"],
-            .main,
-            .stApp {
-                background-color: #ffffff !important;
-                color: #31333F !important;
-            }
-        </style>
-        """, unsafe_allow_html=True)
-
-
 def format_timestamp_in_user_timezone(
     timestamp_str: str,
     format: str = "%Y-%m-%d %H:%M %Z"

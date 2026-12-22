@@ -244,19 +244,19 @@ def get_research_repository():
 
 # Cached helper functions for data fetching
 @cache_data(ttl=300)
-def get_cached_unique_tickers(repo: ResearchRepository):
+def get_cached_unique_tickers(_repo: ResearchRepository):
     """Get unique tickers with caching (5min TTL)"""
     try:
-        return repo.get_unique_tickers()
+        return _repo.get_unique_tickers()
     except Exception as e:
         logger.error(f"Error fetching unique tickers: {e}", exc_info=True)
         return []
 
 @cache_data(ttl=60)
-def get_cached_statistics(repo: ResearchRepository):
+def get_cached_statistics(_repo: ResearchRepository):
     """Get article statistics with caching (60s TTL)"""
     try:
-        return repo.get_article_statistics(days=90)
+        return _repo.get_article_statistics(days=90)
     except Exception as e:
         logger.error(f"Error fetching statistics: {e}", exc_info=True)
         return {
@@ -267,11 +267,11 @@ def get_cached_statistics(repo: ResearchRepository):
         }
 
 @cache_data(ttl=60)
-def get_cached_embedding_stats(repo: ResearchRepository):
+def get_cached_embedding_stats(_repo: ResearchRepository):
     """Get embedding statistics with caching (60s TTL)"""
     try:
         embedding_stats_query = "SELECT COUNT(*) as total, COUNT(embedding) as embedded FROM research_articles"
-        result = repo.client.execute_query(embedding_stats_query)
+        result = _repo.client.execute_query(embedding_stats_query)
         if result:
             return result[0]['total'], result[0]['embedded']
         return 0, 0
@@ -279,9 +279,8 @@ def get_cached_embedding_stats(repo: ResearchRepository):
         logger.error(f"Error fetching embedding stats: {e}", exc_info=True)
         return 0, 0
 
-@cache_data(ttl=30)
-def get_cached_articles(
-    repo: ResearchRepository,
+def fetch_articles(
+    _repo: ResearchRepository,
     start_date: Optional[datetime],
     end_date: Optional[datetime],
     article_type_filter: Optional[str],
@@ -290,12 +289,12 @@ def get_cached_articles(
     per_page: int,
     offset: int
 ):
-    """Get articles with caching (30s TTL for fresher data during active use)"""
+    """Get articles. Not cached: deletes and re-analysis must show on the next page load."""
     try:
         tickers_filter = [ticker_filter] if ticker_filter else None
         
         if start_date and end_date:
-            articles = repo.get_articles_by_date_range(
+            articles = _repo.get_articles_by_date_range(
                 start_date=start_date,
                 end_date=end_date,
                 article_type=article_type_filter,
@@ -305,7 +304,7 @@ def get_cached_articles(
                 offset=offset
             )
         else:
-            articles = repo.get_all_articles(
+            articles = _repo.get_all_articles(
                 article_type=article_type_filter,
                 search_text=search_filter,
                 tickers_filter=tickers_filter,
@@ -408,8 +407,8 @@ def research_dashboard():
         LIKELY_JUNK_POOL_SIZE = 3000
         junk_total = 0
         if show_likely_junk and is_admin():
-            articles_pool = get_cached_articles(
-                repo=repo,
+            articles_pool = fetch_articles(
+                _repo=repo,
                 start_date=start_date,
                 end_date=end_date,
                 article_type_filter=article_type_filter,
@@ -434,8 +433,8 @@ def research_dashboard():
                     offset=offset
                 )
             else:
-                articles = get_cached_articles(
-                    repo=repo,
+                articles = fetch_articles(
+                    _repo=repo,
                     start_date=start_date,
                     end_date=end_date,
                     article_type_filter=article_type_filter,
