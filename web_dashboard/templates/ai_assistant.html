@@ -8,159 +8,98 @@
 {% endblock %}
 
 {% block content %}
-<div id="ai-assistant-content" class="flex flex-col h-[calc(100vh-200px)]">
-    <!-- Header with Model Picker and Clear Chat button -->
-    <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
-        <h2 class="text-2xl font-bold text-text-primary">💬 Chat</h2>
-        <div class="flex items-center gap-2 flex-wrap">
-            <label for="chat-model-select" class="sr-only">AI Model</label>
-            <div class="flex items-center gap-1.5">
-                <i class="fas fa-microchip text-text-secondary text-sm" aria-hidden="true"></i>
-                <select id="chat-model-select" aria-label="Select AI model"
-                    title="Switch AI model for this chat (defaults to your Settings preference)"
-                    class="px-3 py-2 text-sm text-text-primary bg-dashboard-surface border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-accent focus:border-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed max-w-[240px]">
-                    <option value="">Loading models…</option>
-                </select>
-            </div>
-            <button id="clear-chat-btn"
-                class="px-4 py-2 text-text-primary bg-transparent border border-border hover:bg-dashboard-surface-alt rounded-lg text-sm font-medium transition-colors focus:ring-2 focus:ring-text-secondary/30 focus:ring-offset-2">
-                🧹 Clear Chat
-            </button>
-        </div>
-    </div>
+<div id="ai-assistant-content" class="flex h-[calc(100dvh-180px)] min-h-[420px] gap-4">
+    <div id="chat-history-backdrop" class="hidden fixed inset-0 z-40 bg-black/50 lg:!hidden" aria-hidden="true"></div>
+    <div id="ai-drawer-backdrop" class="hidden fixed inset-0 z-40 bg-black/50 md:!hidden" aria-hidden="true"></div>
 
-    <!-- Toggle button for AI drawer (visible on all screens) -->
-    <button id="ai-drawer-toggle"
-        class="fixed bottom-4 right-24 z-50 px-4 py-3 text-accent bg-transparent border border-accent rounded-full shadow-lg hover:bg-accent/10 transition-colors focus:ring-2 focus:ring-accent/30 focus:ring-offset-2 flex items-center gap-2"
-        aria-label="Toggle AI drawer" title="Toggle AI drawer">
-        <i class="fas fa-sliders-h" id="ai-drawer-toggle-icon"></i>
-        <span class="text-sm font-medium">Research + Settings</span>
-    </button>
+    <!-- Saved chats: a column on wide screens, a panel over the page on small ones -->
+    <nav id="chat-history" aria-label="Your chats"
+        class="hidden fixed inset-y-0 left-0 z-50 w-72 flex-col border-r border-border bg-dashboard-surface p-3 [&:not(.hidden)]:flex lg:static lg:z-auto lg:!flex lg:w-60 lg:shrink-0 lg:bg-transparent lg:p-0 lg:pr-3">
+        <input id="chat-history-search" type="search" placeholder="Search chats" aria-label="Search chats"
+            class="mb-1 w-full rounded-lg border border-border bg-dashboard-surface px-3 py-2 text-sm text-text-primary placeholder-text-tertiary focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-hidden">
+        <div id="chat-history-list" class="min-h-0 flex-1 overflow-y-auto"></div>
+    </nav>
 
-    <!-- Backdrop overlay for mobile drawer (hidden by default) -->
-    <div id="ai-drawer-backdrop" class="hidden fixed inset-0 bg-black/50 z-40 transition-opacity duration-300 md:hidden"
-        aria-hidden="true">
-    </div>
+        <!-- Chat -->
+        <section id="chat-column" class="flex min-w-0 flex-1 flex-col" aria-label="Chat">
+            <header class="mb-3 flex items-center gap-2">
+                <button id="chat-history-toggle" type="button" aria-label="Your chats" title="Your chats"
+                    aria-controls="chat-history" aria-expanded="false"
+                    class="rounded-lg border border-border px-3 py-2 text-sm text-text-primary hover:bg-dashboard-surface-alt focus:ring-2 focus:ring-accent/30 focus:outline-hidden lg:hidden">
+                    <i class="fas fa-clock-rotate-left" aria-hidden="true"></i>
+                </button>
+                <h2 id="chat-title" class="min-w-0 flex-1 truncate text-lg font-semibold text-text-primary">New chat</h2>
+                <button id="new-chat-btn" type="button" aria-label="New chat" class="btn-outline whitespace-nowrap">
+                    <i class="fas fa-plus sm:mr-1.5" aria-hidden="true"></i><span class="hidden sm:inline">New chat</span>
+                </button>
+                <button id="ai-drawer-toggle" type="button" aria-label="Research and data" aria-controls="ai-drawer" aria-expanded="false"
+                    class="rounded-lg border border-border px-3 py-2 text-sm whitespace-nowrap text-text-primary hover:bg-dashboard-surface-alt focus:ring-2 focus:ring-accent/30 focus:outline-hidden">
+                    <i class="fas fa-sliders-h sm:mr-1.5" aria-hidden="true"></i><span class="hidden sm:inline">Research and data</span>
+                </button>
+            </header>
 
-    <!-- Main layout: Chat (left) and Quick Research (right) -->
-    <div class="flex gap-4 flex-1 min-h-0">
-        <!-- Left Column: Chat Interface (70%) -->
-        <div id="chat-column" class="flex-1 flex flex-col min-w-0 min-h-0 transition-all duration-300">
-            <!-- Context Preview Panel (collapsed by default — chat gets the viewport) -->
-            <div id="context-preview-panel" class="mb-4 border border-border rounded-lg bg-dashboard-surface-alt">
-                <div class="p-3 flex items-center justify-between gap-2">
-                    <button type="button" id="context-preview-toggle" data-collapse-toggle="context-preview-body"
-                        aria-expanded="false" aria-controls="context-preview-body"
-                        class="flex-1 min-w-0 text-left flex items-center justify-between gap-2 font-semibold text-text-primary hover:text-accent transition-colors focus:ring-2 focus:ring-accent/20 focus:outline-hidden rounded-md">
-                        <span class="truncate">Context Preview<span id="context-char-badge"
-                                class="ml-2 text-xs font-normal text-text-tertiary">(loading...)</span>
-                        </span>
-                        <svg data-accordion-icon class="w-3 h-3 shrink-0 transition-transform text-text-secondary"
-                            aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 10 6">
-                            <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M9 5 5 1 1 5" />
-                        </svg>
-                    </button>
-                    <button id="context-copy-btn" type="button"
-                        class="px-2 py-1 text-xs text-text-primary bg-transparent border border-border hover:bg-dashboard-surface rounded-md transition-colors focus:ring-2 focus:ring-text-secondary/30 focus:ring-offset-2"
-                        title="Copy context preview" aria-label="Copy context preview to clipboard">
-                        <i class="fas fa-copy mr-1"></i>Copy
-                    </button>
-                </div>
-                <div id="context-preview-body" class="hidden p-3 pt-0 border-t border-border">
-                    <p class="text-xs text-text-secondary mb-2 mt-3">This data is sent to the LLM with the first
-                        message of each conversation. Clear chat to reset context.</p>
-                    <pre id="context-preview-content"
-                        class="w-full p-3 border-2 border-accent rounded-lg text-xs font-mono overflow-x-auto whitespace-pre bg-slate-950 text-cyan-300 max-h-64 overflow-y-auto"><span class="inline-flex items-center gap-2"><i class="fas fa-spinner fa-spin"></i><span>Loading context</span></span></pre>
-                </div>
-            </div>
-
-            <!-- Chat Messages Container -->
-            <div id="chat-container"
-                class="flex-1 min-h-0 overflow-y-auto border border-border rounded-lg p-4 mb-4 bg-dashboard-surface-alt">
-                <div id="chat-messages" class="space-y-4" role="log" aria-live="polite" aria-label="Chat messages">
-                    <!-- Messages will be inserted here -->
-                </div>
-                <!-- Retry Button (shown when last message is from assistant) -->
-                <div id="retry-button-container" class="hidden mt-4 text-center">
-                    <button id="retry-btn"
-                        class="px-4 py-2 text-text-primary bg-transparent border border-border hover:bg-dashboard-surface-alt rounded-lg text-sm font-medium transition-colors focus:ring-2 focus:ring-text-secondary/30 focus:ring-offset-2">
-                        🔁 Retry Last Response
-                    </button>
-                </div>
-            </div>
-
-            <!-- Suggested Prompt Area (hidden by default) -->
-            <div id="suggested-prompt-area" class="hidden mb-4">
-                <div class="bg-theme-info-bg/10 border border-theme-info-text/20 rounded-lg p-4">
-                    <h3 class="font-semibold mb-2 text-text-primary">✏️ Edit Your Prompt</h3>
-                    <p class="text-sm text-text-secondary mb-2">Review and edit the prompt below, then
-                        click Send.</p>
-                    <textarea id="editable-prompt" rows="4"
-                        class="w-full p-2 border border-border rounded-lg mb-2 bg-dashboard-surface text-text-primary focus:ring-2 focus:ring-accent focus:border-accent"></textarea>
-                    <div class="flex gap-2">
-                        <button id="send-edited-prompt-btn"
-                            class="px-4 py-2 text-accent bg-transparent border border-accent rounded-lg hover:bg-accent/10 focus:ring-2 focus:ring-accent/30 focus:ring-offset-2 transition-colors">
-                            📩 Send
-                        </button>
-                        <button id="cancel-edited-prompt-btn"
-                            class="px-4 py-2 text-text-primary bg-transparent border border-border rounded-lg hover:bg-dashboard-surface-alt focus:ring-2 focus:ring-text-secondary/30 focus:ring-offset-2 transition-colors">
-                            ? Cancel
-                        </button>
+            <div class="relative min-h-0 flex-1">
+                <div id="chat-container" class="h-full overflow-y-auto">
+                    <div class="mx-auto max-w-3xl px-1 pb-6">
+                        <!-- Shown until the first question -->
+                        <div id="chat-start" class="pt-6 md:pt-12">
+                            <h3 class="mb-1 text-2xl font-semibold text-text-primary">What do you want to know?</h3>
+                            <p class="mb-6 text-text-secondary">Ask about your portfolio, or start with one of these. Each one
+                                looks things up first and takes 1 to 3 minutes.</p>
+                            <div class="grid gap-3 sm:grid-cols-2">
+                                {% for action, title, text in [
+                                    ('portfolio', 'Check my holdings', 'Big movers, sell or risk flags, and earnings in the next two weeks'),
+                                    ('market', 'Market today', 'What is really driving today, and what it means for your holdings'),
+                                    ('setups', 'Best setups now', 'Buy setups near their entry price, checked against the news'),
+                                    ('movers', 'Movers worth a look', 'Why the biggest movers moved, and which ones deserve a closer look'),
+                                ] %}
+                                <button type="button" data-quick-action="{{ action }}"
+                                    class="rounded-xl border border-border bg-dashboard-surface p-4 text-left transition-colors hover:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-hidden">
+                                    <span class="block font-medium text-text-primary">{{ title }}</span>
+                                    <span class="mt-1 block text-sm text-text-secondary">{{ text }}</span>
+                                </button>
+                                {% endfor %}
+                            </div>
+                        </div>
+                        <div id="chat-messages" class="space-y-6" role="log" aria-label="Chat messages"></div>
                     </div>
                 </div>
-            </div>
-
-            <!-- Start Analysis Workflow (shown when no messages) -->
-            <div id="start-analysis-area" class="hidden mb-4">
-                <div class="bg-theme-success-bg/10 border border-theme-success-text/20 rounded-lg p-4">
-                    <h3 class="font-semibold mb-2 text-text-primary">🚀 Start Analysis</h3>
-                    <p class="text-sm text-text-secondary mb-2">Review and edit the prompt below, then
-                        click Run to start.</p>
-                    <textarea id="initial-prompt" rows="6"
-                        class="w-full p-2 border border-border rounded-lg mb-2 bg-dashboard-surface text-text-primary focus:ring-2 focus:ring-accent focus:border-accent"></textarea>
-                    <button id="run-analysis-btn"
-                        class="px-4 py-2 text-theme-success-text bg-transparent border border-theme-success-text rounded-lg hover:bg-theme-success-bg/10 focus:ring-2 focus:ring-theme-success-bg/30 focus:ring-offset-2 transition-colors">
-                        ▶️ Run Analysis
-                    </button>
-                </div>
-            </div>
-
-            <!-- Chat Input -->
-            <div class="flex gap-2">
-                <input type="text" id="chat-input" placeholder="Ask about your portfolio... (Enter to send)"
-                    aria-label="Chat message input, press Enter to send"
-                    class="flex-1 px-4 py-3 border border-border rounded-lg bg-dashboard-surface text-text-primary placeholder-text-tertiary focus:outline-hidden focus:ring-2 focus:ring-accent focus:border-accent transition-colors">
-                <button id="send-btn"
-                    class="px-6 py-3 text-accent bg-transparent border border-accent rounded-lg hover:bg-accent/10 font-medium focus:ring-2 focus:ring-accent/30 focus:ring-offset-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                    <i class="fas fa-paper-plane mr-2"></i>Send
-                </button>
-                <button id="stop-btn" type="button"
-                    class="hidden px-5 py-3 text-theme-error-text bg-transparent border border-theme-error-text rounded-lg hover:bg-theme-error-bg/10 font-medium focus:ring-2 focus:ring-theme-error-bg/30 focus:ring-offset-2 transition-colors items-center gap-2"
-                    title="Stop generating response" aria-label="Stop generating response">
-                    <i class="fas fa-stop mr-1"></i>Stop
+                <button id="chat-jump-btn" type="button"
+                    class="hidden absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-border bg-dashboard-surface px-3 py-1.5 text-sm text-text-primary shadow-md hover:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-hidden">
+                    <i class="fas fa-arrow-down mr-1.5" aria-hidden="true"></i>Newest
                 </button>
             </div>
 
-            <!-- Context Usage Footer -->
-            <div class="mt-4 pt-4 border-t border-border">
-                <div class="flex justify-between text-sm text-text-secondary flex-wrap gap-2">
-                    <div>
-                        <span id="context-usage">Context: 0 / 0 tokens (0%)</span>
-                    </div>
-                    <div>
-                        <span id="context-items">Context Items: 0</span>
-                    </div>
-                    <div>
-                        <span id="model-info">Model: <span id="current-model">-</span></span>
+            <!-- Question box -->
+            <div class="mx-auto w-full max-w-3xl pt-2">
+                <div id="edit-banner" class="hidden mb-2 flex items-center justify-between rounded-lg bg-theme-info-bg/20 px-3 py-2 text-sm text-text-primary">
+                    <span>Editing an earlier question. Sending replaces it and what came after.</span>
+                    <button id="cancel-edit-btn" type="button" class="ml-3 underline underline-offset-2">Cancel</button>
+                </div>
+                <div class="rounded-2xl border border-border bg-dashboard-surface p-2 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+                    <textarea id="chat-input" rows="1" maxlength="20000" placeholder="Ask about your portfolio"
+                        aria-label="Your question. Enter sends, Shift and Enter adds a line."
+                        class="block max-h-[200px] w-full resize-none border-0 bg-transparent px-2 py-2 text-text-primary placeholder-text-tertiary focus:ring-0 focus:outline-hidden"></textarea>
+                    <div class="flex items-center justify-between gap-2">
+                        <select id="chat-model-select" aria-label="AI model" title="AI model for this chat"
+                            class="max-w-[60%] truncate rounded-lg border-0 bg-transparent py-1.5 pl-2 pr-8 text-sm text-text-secondary hover:text-text-primary focus:ring-2 focus:ring-accent/30 disabled:opacity-60">
+                            <option value="">Loading models…</option>
+                        </select>
+                        <button id="send-btn" type="button" class="btn-outline">
+                            <i class="fas fa-arrow-up mr-1.5" aria-hidden="true"></i>Send
+                        </button>
+                        <button id="stop-btn" type="button" class="hidden btn-outline-danger">
+                            <i class="fas fa-stop mr-1.5" aria-hidden="true"></i>Stop
+                        </button>
                     </div>
                 </div>
+                <p id="context-usage" class="mt-1.5 px-2 text-xs text-text-secondary"></p>
             </div>
-        </div>
+        </section>
 
         <!-- Right Column: AI Drawer (Quick Research + Settings) -->
         <div id="ai-drawer"
-            class="fixed inset-y-0 right-0 z-50 w-[85%] max-w-xs bg-dashboard-surface shadow-xl transition-all duration-300 ease-in-out overflow-y-auto md:sticky md:top-0 md:max-h-[calc(100vh-200px)] md:shadow-none flex-shrink-0">
+            class="fixed inset-y-0 right-0 z-50 w-[85%] max-w-xs bg-dashboard-surface shadow-xl transition-all duration-300 ease-in-out overflow-y-auto md:sticky md:top-0 md:max-h-full md:shadow-none flex-shrink-0">
             <div id="quick-research-sidebar">
                 <div class="flex items-end justify-between mb-3">
                     <div class="border-b border-border">
@@ -211,19 +150,19 @@
 
                         <!-- Ticker-Specific Actions -->
                         <div id="ticker-actions" class="hidden mb-4">
-                            <button id="research-ticker-btn" title="Stored plan, price action, articles read in full, bull vs bear, verdict"
+                            <button type="button" id="research-ticker-btn" data-quick-action="research" title="Stored plan, price action, articles read in full, bull vs bear, verdict"
                                 class="w-full mb-2 px-3 py-2 text-accent bg-transparent border border-accent rounded-lg text-sm transition-colors hover:bg-accent/10 focus:ring-2 focus:ring-accent/30 focus:ring-offset-2">
                                 🔎 Deep dive
                             </button>
-                            <button id="analyze-ticker-btn" title="Biggest recent moves matched to the news around them"
+                            <button type="button" id="analyze-ticker-btn" data-quick-action="analyze" title="Biggest recent moves matched to the news around them"
                                 class="w-full mb-2 px-3 py-2 text-accent bg-transparent border border-accent rounded-lg text-sm transition-colors hover:bg-accent/10 focus:ring-2 focus:ring-accent/30 focus:ring-offset-2">
                                 ❓ Why did it move?
                             </button>
-                            <button id="compare-tickers-btn"
+                            <button type="button" id="compare-tickers-btn" data-quick-action="compare"
                                 class="w-full mb-2 px-3 py-2 text-accent bg-transparent border border-accent rounded-lg text-sm hidden transition-colors hover:bg-accent/10 focus:ring-2 focus:ring-accent/30 focus:ring-offset-2">
                                 ⚖️ Compare — which one?
                             </button>
-                            <button id="earnings-ticker-btn"
+                            <button type="button" id="earnings-ticker-btn" data-quick-action="earnings"
                                 class="w-full mb-2 px-3 py-2 text-accent bg-transparent border border-accent rounded-lg text-sm transition-colors hover:bg-accent/10 focus:ring-2 focus:ring-accent/30 focus:ring-offset-2">
                                 💰 Earnings: next date / last report
                             </button>
@@ -231,19 +170,19 @@
 
                         <!-- General Prompts -->
                         <div class="mb-4">
-                            <button id="market-news-btn" title="Index/sector tape, the real drivers with sources, what it means for your holdings"
+                            <button type="button" id="market-news-btn" data-quick-action="market" title="Index/sector tape, the real drivers with sources, what it means for your holdings"
                                 class="w-full mb-2 px-3 py-2 text-left text-theme-success-text bg-transparent border border-theme-success-text rounded-lg text-sm transition-colors hover:bg-theme-success-bg/10 focus:ring-2 focus:ring-theme-success-bg/30 focus:ring-offset-2">
                                 🌅 Market today
                             </button>
-                            <button id="movers-btn" title="Today's liquid gainers/losers, why they moved, 2-3 worth a closer look"
+                            <button type="button" id="movers-btn" data-quick-action="movers" title="Today's liquid gainers/losers, why they moved, 2-3 worth a closer look"
                                 class="w-full mb-2 px-3 py-2 text-left text-theme-success-text bg-transparent border border-theme-success-text rounded-lg text-sm transition-colors hover:bg-theme-success-bg/10 focus:ring-2 focus:ring-theme-success-bg/30 focus:ring-offset-2">
                                 🔥 Movers worth a look
                             </button>
-                            <button id="setups-btn" title="BUY setups near their entry zone, checked against today's news"
+                            <button type="button" id="setups-btn" data-quick-action="setups" title="BUY setups near their entry zone, checked against today's news"
                                 class="w-full mb-2 px-3 py-2 text-left text-theme-success-text bg-transparent border border-theme-success-text rounded-lg text-sm transition-colors hover:bg-theme-success-bg/10 focus:ring-2 focus:ring-theme-success-bg/30 focus:ring-offset-2">
                                 🎯 Best setups now
                             </button>
-                            <button id="portfolio-analysis-btn" title="Biggest movers in the fund, SELL/RISK flags, earnings in the next 2 weeks"
+                            <button type="button" id="portfolio-analysis-btn" data-quick-action="portfolio" title="Biggest movers in the fund, SELL/RISK flags, earnings in the next 2 weeks"
                                 class="w-full mb-2 px-3 py-2 text-left text-theme-success-text bg-transparent border border-theme-success-text rounded-lg text-sm transition-colors hover:bg-theme-success-bg/10 focus:ring-2 focus:ring-theme-success-bg/30 focus:ring-offset-2">
                                 🛡️ Check my holdings
                             </button>
@@ -363,18 +302,24 @@
 
                     <hr class="border-border my-6">
 
-                    <!-- Context Summary -->
+                    <!-- What gets sent -->
                     <div>
-                        <p class="text-xs text-text-secondary mb-2" id="context-summary">No context items selected</p>
-                        <button id="clear-context-btn"
-                            class="w-full btn-outline-danger mb-4">
-                            🧹 Clear All
-                        </button>
+                        <p class="text-xs text-text-secondary mb-2" id="context-summary"></p>
+                        <button id="clear-context-btn" type="button" class="w-full btn-outline-danger mb-4">Turn all off</button>
+                        <details>
+                            <summary class="cursor-pointer text-sm font-semibold text-text-primary">What the AI sees
+                                <span id="context-char-badge" class="font-normal text-xs text-text-secondary"></span></summary>
+                            <p class="my-2 text-xs text-text-secondary">Sent with each question, so answers use current numbers.</p>
+                            <div class="mb-2 flex gap-2">
+                                <button id="context-copy-btn" type="button" class="btn-outline-sm"><i class="fas fa-copy mr-1"></i>Copy</button>
+                                <button id="context-retry-btn" type="button" class="hidden btn-outline-sm">Load again</button>
+                            </div>
+                            <pre id="context-preview-content" class="max-h-64 overflow-auto rounded-lg border border-border bg-dashboard-surface-alt p-3 font-mono text-xs whitespace-pre text-text-primary"></pre>
+                        </details>
                     </div>
                 </div>
             </div>
         </div>
-    </div>
 </div>
 
 <!-- Markdown rendering library -->

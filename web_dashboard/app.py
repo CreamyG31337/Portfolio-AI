@@ -859,6 +859,8 @@ except Exception as e:
 try:
     from routes.ai_routes import ai_bp
     app.register_blueprint(ai_bp)
+    from routes.ai_conversation_routes import ai_conversation_bp
+    app.register_blueprint(ai_conversation_bp)
     logger.info("✅ Registered AI Blueprint")
 except Exception as e:
     logger.error(f"Failed to register AI Blueprint: {e}", exc_info=True)
