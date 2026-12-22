@@ -93,6 +93,26 @@ interface AiActivityResponse {
     running_ai?: Array<Record<string, unknown>>;
     recent_executions?: Array<Record<string, unknown>>;
     tracked_ai_job_names?: string[];
+    /** null when the queue could not be read. */
+    queue?: AiQueueActivity | null;
+}
+
+interface AiQueueTask {
+    analysis_type: string;
+    target_key: string;
+    leased_backend?: string | null;
+    host?: string | null;
+    updated_at?: string | null;
+    stalled: boolean;
+}
+
+interface AiQueueActivity {
+    running: AiQueueTask[];
+    waiting: number;
+    waiting_by_type: Record<string, number>;
+    oldest_waiting?: string | null;
+    done_last_hour: number;
+    failed_last_24h: number;
 }
 
 interface JobActionRequest {
@@ -515,6 +535,37 @@ function wireAiActivityControls(): void {
     }
 }
 
+function renderAiQueue(queue: AiQueueActivity | null | undefined): string {
+    if (!queue) {
+        return '<p class="text-sm text-theme-warning-text">Could not read the AI task queue.</p>';
+    }
+    const running = queue.running.length
+        ? `<ul class="list-disc list-inside text-sm text-text-primary space-y-1">${queue.running
+              .map((task) => {
+                  const backend = escapeHtml(task.leased_backend || 'unknown');
+                  const where = task.host ? `${escapeHtml(task.host)} (${backend})` : backend;
+                  const stalled = task.stalled
+                      ? ' <span class="text-theme-warning-text">stalled: worker stopped responding</span>'
+                      : '';
+                  return `<li><code class="text-xs">${escapeHtml(task.analysis_type)}</code> ${escapeHtml(
+                      task.target_key
+                  )} on ${where}${stalled}</li>`;
+              })
+              .join('')}</ul>`
+        : '<p class="text-sm text-text-secondary">Nothing running.</p>';
+    const types = Object.entries(queue.waiting_by_type)
+        .map(([name, count]) => `${escapeHtml(name)}: ${count}`)
+        .join(', ');
+    const waiting = queue.waiting
+        ? `<strong>${queue.waiting}</strong> waiting (${types}), oldest from ${formatTs(queue.oldest_waiting)}`
+        : 'Nothing waiting';
+    return `${running}
+        <p class="text-sm text-text-primary mt-3">${waiting}.</p>
+        <p class="text-xs text-text-secondary mt-1">${queue.done_last_hour} finished in the last hour, ${
+            queue.failed_last_24h
+        } failed in the last 24 hours.</p>`;
+}
+
 async function fetchAiActivity(): Promise<void> {
     const root = document.getElementById('ai-activity-root');
     if (!root) {
@@ -597,11 +648,15 @@ async function fetchAiActivity(): Promise<void> {
 
         const html = `
             <div class="bg-dashboard-surface rounded-lg border border-border p-4">
+                <h3 class="text-base font-bold text-text-primary mb-2"><i class="fas fa-microchip mr-2 text-accent"></i>AI task queue</h3>
+                ${renderAiQueue(data.queue)}
+            </div>
+            <div class="bg-dashboard-surface rounded-lg border border-border p-4">
                 <h3 class="text-base font-bold text-text-primary mb-2"><i class="fas fa-lock mr-2 text-accent"></i>Global AI lock</h3>
                 <p class="text-sm text-text-primary">${lock}</p>
             </div>
             <div class="bg-dashboard-surface rounded-lg border border-border p-4">
-                <h3 class="text-base font-bold text-text-primary mb-2"><i class="fas fa-play-circle mr-2 text-accent"></i>Running AI jobs</h3>
+                <h3 class="text-base font-bold text-text-primary mb-2"><i class="fas fa-play-circle mr-2 text-accent"></i>Running scheduled AI jobs</h3>
                 ${running}
             </div>
             <div class="bg-dashboard-surface rounded-lg border border-border p-4 overflow-x-auto">

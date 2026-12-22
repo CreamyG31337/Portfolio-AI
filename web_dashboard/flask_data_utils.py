@@ -866,11 +866,11 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
             *,
             threshold: float = 0.15,
         ) -> list[date]:
-            """Dates where performance_metrics is missing holdings that positions have.
+            """Dates where performance_metrics diverges from complete position aggregates.
 
-            Only a metrics total well *below* the positions total is suspect. The other way
-            round, it is the position rows that are incomplete (an interrupted backfill), and
-            replacing the metric would put the hole on the chart.
+            A day whose positions total sits far below totals both shortly before and shortly
+            after it has missing rows (an interrupted backfill). The metric is the better
+            number there, and replacing it would put the hole on the chart.
             """
             if metrics_df.empty or positions_df.empty:
                 return []
@@ -880,13 +880,22 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
                 pd.to_datetime(row["date"]).date(): float(row["value"])
                 for row in positions_df.to_dict("records")
             }
+            days = sorted(pos_by_date)
+            totals = [pos_by_date[d] for d in days]
+            nearby = 10  # snapshots each side
+            incomplete = {
+                d
+                for i, d in enumerate(days)
+                if totals[i] < 0.85 * max(totals[max(0, i - nearby):i], default=0.0)
+                and totals[i] < 0.85 * max(totals[i + 1:i + 1 + nearby], default=0.0)
+            }
             for row in metrics_df.itertuples(index=False):
                 d = pd.to_datetime(row.date).date()
                 pos_val = pos_by_date.get(d)
-                if pos_val is None or pos_val <= 0:
+                if pos_val is None or pos_val <= 0 or d in incomplete:
                     continue
                 met_val = float(row.value)
-                if (pos_val - met_val) / pos_val > threshold:
+                if abs(pos_val - met_val) / pos_val > threshold:
                     suspect.append(d)
             return suspect
 

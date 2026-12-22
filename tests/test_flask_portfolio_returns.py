@@ -58,14 +58,24 @@ def _metric(date: str, value: float) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("metric", "position", "expected"),
-    [(200.0, 40.0, 200.0), (40.0, 200.0, 200.0)],
-    ids=["positions incomplete", "metrics incomplete"],
+    ("before", "metric", "position", "expected"),
+    [(198.0, 200.0, 40.0, 200.0), (198.0, 40.0, 200.0, 200.0), (20.0, 400.0, 40.0, 40.0)],
+    ids=["positions incomplete", "metrics incomplete", "metrics too high while building up"],
 )
-def test_the_more_complete_total_wins(metric: float, position: float, expected: float) -> None:
+def test_the_complete_total_wins(
+    before: float, metric: float, position: float, expected: float
+) -> None:
     result = _portfolio(
-        [_day("2026-06-10", 198, 100), _day("2026-06-11", position, 100)],
-        [_metric("2026-06-10", 198.0), _metric("2026-06-11", metric)],
+        [
+            _day("2026-06-10", before, 100),
+            _day("2026-06-11", position, 100),
+            _day("2026-06-12", 199, 100),
+        ],
+        [
+            _metric("2026-06-10", before),
+            _metric("2026-06-11", metric),
+            _metric("2026-06-12", 199.0),
+        ],
         "CAD",
     )
     by_day = dict(zip(result["date"].dt.strftime("%Y-%m-%d"), result["value"], strict=True))

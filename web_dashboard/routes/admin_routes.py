@@ -14,7 +14,7 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # Add parent directory to path to allow importing from root
 sys.path.append(str(Path(__file__).parent.parent))
@@ -31,9 +31,8 @@ from dashboard_config import (
     SHARED_COOKIES_DIR
 )
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
-from datetime import datetime, timedelta
 # Scheduler imports
 try:
     from scheduler import (
@@ -2312,10 +2311,79 @@ def api_job_steps(job_id):
         return jsonify({"error": str(e), "steps": []}), 500
 
 
+def _ai_queue_activity(client: Any) -> dict[str, Any]:
+    """What the AI task workers are doing: running tasks, the backlog, and recent results.
+
+    Scheduled jobs only enqueue this work and finish in seconds, so ``job_executions``
+    alone looks idle while the workers keep a GPU busy for hours.
+    """
+    from collections import Counter
+    from urllib.parse import urlparse
+
+    from supabase_pagination import fetch_all_rows
+
+    def host(*env_names: str) -> str | None:
+        for name in env_names:
+            if url := os.getenv(name):
+                return urlparse(url).hostname
+        return None
+
+    backend_hosts = {
+        "ollama_primary": host("OLLAMA_BASE_URL_AMD", "OLLAMA_BASE_URL"),
+        "ollama_secondary": host("OLLAMA_BASE_URL_NVIDIA", "OLLAMA_BASE_URL_2"),
+    }
+
+    now = datetime.now(timezone.utc)
+    waiting = fetch_all_rows(
+        client,
+        "ai_task_queue",
+        "analysis_type, created_at",
+        filters=[("status", "eq", "pending")],
+        order="id",
+    )
+    running = fetch_all_rows(
+        client,
+        "ai_task_queue",
+        "analysis_type, target_key, leased_backend, leased_until, updated_at",
+        filters=[("status", "eq", "leased")],
+        order="id",
+    )
+    done = (
+        client.supabase.table("ai_task_queue")
+        .select("id", count="exact", head=True)
+        .eq("status", "done")
+        .gte("completed_at", (now - timedelta(hours=1)).isoformat())
+        .execute()
+    )
+    failed = (
+        client.supabase.table("ai_task_queue")
+        .select("id", count="exact", head=True)
+        .eq("status", "failed")
+        .gte("updated_at", (now - timedelta(hours=24)).isoformat())
+        .execute()
+    )
+
+    for task in running:
+        task["host"] = backend_hosts.get(task.get("leased_backend"))
+        lease_end = task.pop("leased_until", None)
+        # Workers renew the lease every ~30s, so an expired one means the worker died.
+        task["stalled"] = bool(
+            lease_end and datetime.fromisoformat(lease_end.replace("Z", "+00:00")) < now
+        )
+    return {
+        "running": sorted(running, key=lambda t: (t.get("leased_backend") or "", t["target_key"])),
+        "waiting": len(waiting),
+        "waiting_by_type": dict(Counter(t["analysis_type"] for t in waiting).most_common()),
+        "oldest_waiting": min((t["created_at"] for t in waiting), default=None),
+        "done_last_hour": done.count or 0,
+        "failed_last_24h": failed.count or 0,
+    }
+
+
 @admin_bp.route("/api/admin/scheduler/ai-activity")
 @require_admin
 def api_scheduler_ai_activity():
-    """Global AI lock + recent LLM job rows (job_executions) for the Jobs admin UI.
+    """Global AI lock, AI task queue, and recent LLM job rows for the Jobs admin UI.
 
     Query params (optional):
         limit: max recent rows to return (default 45, capped at 500).
@@ -2371,9 +2439,16 @@ def api_scheduler_ai_activity():
             if isinstance(em, str) and len(em) > 280:
                 row["error_message"] = em[:280] + "…"
 
+        try:
+            queue = _ai_queue_activity(client)
+        except Exception as queue_error:
+            logger.error("Error reading AI task queue: %s", queue_error, exc_info=True)
+            queue = None
+
         return jsonify(
             {
                 "success": True,
+                "queue": queue,
                 "global_ai_lock_job": lock_holder,
                 "running_ai": running_rows,
                 "recent_executions": recent,
