@@ -17,23 +17,23 @@ def test_get_individual_holdings_performance_flask_vectorized_logic():
     # Create sample data for 2 tickers over 3 days
     # Ticker A: Doubles in value
     # Ticker B: Halves in value
-    # Ticker C: Baseline 0 (should be filtered out)
+    # Ticker C: never priced (should be filtered out)
 
     # Portfolio positions data (no longer includes securities join)
     positions_data = [
         # Ticker A
-        {'ticker': 'A', 'date': '2023-01-01', 'total_value': 100, 'currency': 'USD'},
-        {'ticker': 'A', 'date': '2023-01-02', 'total_value': 150, 'currency': 'USD'},
-        {'ticker': 'A', 'date': '2023-01-03', 'total_value': 200, 'currency': 'USD'},
+        {'ticker': 'A', 'date': '2023-01-01', 'shares': 1, 'price': 100, 'total_value': 100, 'cost_basis': 100, 'currency': 'USD'},
+        {'ticker': 'A', 'date': '2023-01-02', 'shares': 1, 'price': 150, 'total_value': 150, 'cost_basis': 100, 'currency': 'USD'},
+        {'ticker': 'A', 'date': '2023-01-03', 'shares': 1, 'price': 200, 'total_value': 200, 'cost_basis': 100, 'currency': 'USD'},
 
         # Ticker B
-        {'ticker': 'B', 'date': '2023-01-01', 'total_value': 100, 'currency': 'USD'},
-        {'ticker': 'B', 'date': '2023-01-02', 'total_value': 75, 'currency': 'USD'},
-        {'ticker': 'B', 'date': '2023-01-03', 'total_value': 50, 'currency': 'USD'},
+        {'ticker': 'B', 'date': '2023-01-01', 'shares': 1, 'price': 100, 'total_value': 100, 'cost_basis': 100, 'currency': 'USD'},
+        {'ticker': 'B', 'date': '2023-01-02', 'shares': 1, 'price': 75, 'total_value': 75, 'cost_basis': 100, 'currency': 'USD'},
+        {'ticker': 'B', 'date': '2023-01-03', 'shares': 1, 'price': 50, 'total_value': 50, 'cost_basis': 100, 'currency': 'USD'},
 
-        # Ticker C (Baseline 0)
-        {'ticker': 'C', 'date': '2023-01-01', 'total_value': 0, 'currency': 'USD'},
-        {'ticker': 'C', 'date': '2023-01-02', 'total_value': 10, 'currency': 'USD'},
+        # Ticker C (never priced)
+        {'ticker': 'C', 'date': '2023-01-01', 'shares': 1, 'price': 0, 'total_value': 0, 'cost_basis': 100, 'currency': 'USD'},
+        {'ticker': 'C', 'date': '2023-01-02', 'shares': 1, 'price': 0, 'total_value': 0, 'cost_basis': 100, 'currency': 'USD'},
     ]
 
     # Securities metadata (fetched separately)
@@ -60,6 +60,7 @@ def test_get_individual_holdings_performance_flask_vectorized_logic():
             query_mock.select.return_value = select_mock
             select_mock.eq.return_value = eq_mock
             eq_mock.order.return_value = order_mock
+            order_mock.order.return_value = order_mock  # tie-breaker sort on id
             order_mock.range.return_value = range_mock
             
             # For pagination: return data on first call, empty on second
@@ -106,9 +107,9 @@ def test_get_individual_holdings_performance_flask_vectorized_logic():
         # Return Pct: (200/100 - 1)*100 = 100%
         assert df_a['return_pct'].iloc[0] == 100.0
         assert df_a['return_pct'].iloc[-1] == 100.0
-        # Daily PnL Pct: NaN, 50, 50
+        # Daily PnL Pct, relative to the previous day: NaN, 50, 33.3
         assert pd.isna(df_a['daily_pnl_pct'].iloc[0])
-        np.testing.assert_allclose(df_a['daily_pnl_pct'].iloc[1:].values, [50.0, 50.0])
+        np.testing.assert_allclose(df_a['daily_pnl_pct'].iloc[1:].values, [50.0, 100 / 3])
         # Metadata
         assert df_a['sector'].iloc[0] == 'Tech'
         assert df_a['currency'].iloc[0] == 'USD'

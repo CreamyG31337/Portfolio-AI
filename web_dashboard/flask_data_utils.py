@@ -602,6 +602,43 @@ def _calculate_performance_metrics_flask_cached(
         return empty
 
 
+def _convert_daily_totals_from_cad(
+    client: SupabaseClient, daily_totals: pd.DataFrame, display_currency: str
+) -> pd.DataFrame:
+    """Convert stored CAD daily totals into ``display_currency`` at each day's own rate.
+
+    Snapshots were converted to CAD with that day's rate, so dividing by the same rate gives
+    back native values. Days before the first stored rate were converted with the 1.35
+    fallback, so the same fallback undoes them. Return percentages are unaffected.
+    """
+    from portfolio_summary_math import fallback_fx_rates
+
+    days = pd.to_datetime(daily_totals["date"]).dt.normalize()
+    # Look back a little further so the first day can use the previous session's rate.
+    stored = client.get_exchange_rates(
+        (days.min() - pd.Timedelta(days=7)).to_pydatetime(),
+        (days.max() + pd.Timedelta(days=1)).to_pydatetime(),
+        display_currency,
+        "CAD",
+    )
+    fallback = fallback_fx_rates([display_currency], "CAD")[display_currency]
+    if stored:
+        by_day = pd.Series(
+            [float(row["rate"]) for row in stored],
+            index=pd.to_datetime([str(row["timestamp"])[:10] for row in stored]),
+        )
+        by_day = by_day[~by_day.index.duplicated(keep="last")].sort_index()
+        rates = by_day.reindex(days, method="ffill").fillna(fallback).to_numpy()
+    else:
+        logger.warning("No stored %s/CAD rates, using fallback %s", display_currency, fallback)
+        rates = fallback
+
+    converted = daily_totals.copy()
+    for col in ("value", "cost_basis", "pnl"):
+        converted[col] = converted[col].astype(float) / rates
+    return converted
+
+
 @cache_data(ttl=300, skip_cache_if=skip_cache_if_empty_dataframe, user_scoped=True)
 def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = None, display_currency: Optional[str] = None, _cache_version: Optional[str] = None) -> pd.DataFrame:
     """Calculate portfolio value over time (Flask version - Robust)
@@ -829,7 +866,12 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
             *,
             threshold: float = 0.15,
         ) -> list[date]:
-            """Dates where performance_metrics diverges from position aggregates."""
+            """Dates where performance_metrics is missing holdings that positions have.
+
+            Only a metrics total well *below* the positions total is suspect. The other way
+            round, it is the position rows that are incomplete (an interrupted backfill), and
+            replacing the metric would put the hole on the chart.
+            """
             if metrics_df.empty or positions_df.empty:
                 return []
 
@@ -844,7 +886,7 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
                 if pos_val is None or pos_val <= 0:
                     continue
                 met_val = float(row.value)
-                if abs(pos_val - met_val) / pos_val > threshold:
+                if (pos_val - met_val) / pos_val > threshold:
                     suspect.append(d)
             return suspect
 
@@ -1132,6 +1174,12 @@ def calculate_portfolio_value_over_time_flask(fund: str, days: Optional[int] = N
                 return pd.DataFrame()
             daily_totals = daily_totals.sort_values("date").reset_index(drop=True)
         
+        # Everything above is in CAD, the base currency of every fund.
+        if display_currency.upper() != 'CAD':
+            daily_totals = _convert_daily_totals_from_cad(
+                client, daily_totals, display_currency.upper()
+            )
+
         # Performance calculation
         daily_totals['performance_pct'] = np.where(
             daily_totals['cost_basis'] > 0,
@@ -1226,6 +1274,9 @@ def fetch_dividend_log_flask(days_lookback: int = 365, fund: Optional[str] = Non
 @cache_data(ttl=300, skip_cache_if=skip_cache_if_empty_dataframe, user_scoped=True)
 def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.DataFrame:
     """Get performance data for individual holdings in a fund.
+
+    Returns follow the share price, not the position's value, so buying or selling part of a
+    holding does not count as a gain or loss.
     
     Args:
         fund: Fund name (required)
@@ -1262,7 +1313,7 @@ def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.Da
         all_rows = fetch_all_rows(
             client,
             "portfolio_positions",
-            "ticker, date, shares, price, total_value, currency",
+            "ticker, date, shares, price, total_value, cost_basis, currency",
             filters=filters,
             order="date",
             order_secondary="id",
@@ -1338,27 +1389,24 @@ def get_individual_holdings_performance_flask(fund: str, days: int = 7) -> pd.Da
         # Sort by ticker and date
         df.sort_values(['ticker', 'date'], inplace=True)
         
-        # Group by ticker
+        numeric_cols = ['shares', 'price', 'cost_basis']
+        df[numeric_cols] = df.reindex(columns=numeric_cols).apply(pd.to_numeric, errors='coerce')
+        df = df[df['price'] > 0].copy()
+        previous = df.groupby('ticker')[numeric_cols].shift()
+
+        # Day-over-day growth is the price change. The exception is a split: the share count
+        # moves while the cost does not, and only price * shares is comparable across it.
+        growth = df['price'] / previous['price']
+        same_cost = (df['cost_basis'] - previous['cost_basis']).abs() <= previous['cost_basis'].abs() * 0.005
+        share_growth = df['shares'] / previous['shares']
+        is_split = same_cost & ((share_growth - 1).abs() > 0.01)
+        growth = growth.where(~is_split, growth * share_growth)
+
+        df['daily_pnl_pct'] = (growth - 1) * 100
+        df['performance_index'] = growth.fillna(1.0).groupby(df['ticker']).cumprod() * 100
+
         grouped = df.groupby('ticker')
-
-        # Calculate baseline value (first total_value) for each ticker
-        df['baseline_value'] = grouped['total_value'].transform('first').astype(float)
-
-        # Filter out 0 baselines (equivalent to skip in loop)
-        df = df[df['baseline_value'] != 0].copy()
-
-        # Re-group after filtering
-        grouped = df.groupby('ticker')
-
-        # Calculate performance index
-        df['performance_index'] = (df['total_value'].astype(float) / df['baseline_value']) * 100
-
-        # Calculate last value for each ticker to compute total return pct
-        df['last_value'] = grouped['total_value'].transform('last').astype(float)
-        df['return_pct'] = ((df['last_value'] / df['baseline_value']) - 1) * 100
-
-        # Calculate daily P&L percentage (diff of performance_index)
-        df['daily_pnl_pct'] = grouped['performance_index'].diff()
+        df['return_pct'] = grouped['performance_index'].transform('last') - 100
 
         # Metadata backfilling - use first non-null value per ticker
         if 'sector' in df.columns:

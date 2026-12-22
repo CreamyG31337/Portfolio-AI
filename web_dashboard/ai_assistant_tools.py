@@ -750,6 +750,7 @@ def _tool_get_portfolio_performance(
             "trading_days": int(len(curve)),
             "start_value": _val(0),
             "end_value": _val(len(curve) - 1),
+            "value_currency": "CAD",
             "total_return_pct": total_return_pct,
             "peak": {
                 "date": dates.iloc[peak_idx].strftime("%Y-%m-%d"),

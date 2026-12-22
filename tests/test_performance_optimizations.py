@@ -61,8 +61,8 @@ def test_get_first_trade_dates_flask_uses_optimized_selection():
     mock_select = mock_table.select.return_value
     mock_eq = mock_select.eq.return_value
     mock_order = mock_eq.order.return_value
-    mock_limit = mock_order.limit.return_value
-    mock_limit.execute.return_value = mock_result
+    mock_order.order.return_value = mock_order  # tie-breaker sort on id
+    mock_order.range.return_value.execute.return_value = mock_result
 
     with patch('flask_data_utils.get_supabase_client_flask', return_value=mock_client), \
          patch('cache_version.get_cache_version', return_value="v1"):
@@ -80,5 +80,5 @@ def test_get_first_trade_dates_flask_uses_optimized_selection():
         # It should be table("trade_log").select("ticker, date")
         mock_client.supabase.table.assert_called_with("trade_log")
         mock_table.select.assert_called_with("ticker, date")
-        # And limit should be 5000 (or whatever we set)
-        mock_order.limit.assert_called_with(5000)
+        # Paged at the PostgREST row cap
+        mock_order.range.assert_called_once_with(0, 999)
