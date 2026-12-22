@@ -43,11 +43,13 @@ def _normalize_fund_filter(fund: Optional[str]) -> Optional[str]:
     return fund_value
 
 
-def _get_yfinance_ticker_candidates(ticker: str) -> List[str]:
+def _get_yfinance_ticker_candidates(ticker: str, currency: Optional[str] = None) -> List[str]:
     """Return yfinance symbol candidates for potentially ambiguous tickers.
 
     Yahoo uses dash notation for class shares and may require exchange suffixes
-    for Canadian listings (e.g., TECK.B -> TECK-B.TO).
+    for Canadian listings (e.g., TECK.B -> TECK-B.TO). A security whose currency is
+    CAD may be stored without its suffix (XHAK is XHAK.TO), so those are tried first:
+    the bare symbol, where Yahoo has one, is a different US company.
     """
     ticker_upper = ticker.upper().strip()
     candidates: List[str] = []
@@ -55,6 +57,10 @@ def _get_yfinance_ticker_candidates(ticker: str) -> List[str]:
     def _add(symbol: Optional[str]) -> None:
         if symbol and symbol not in candidates:
             candidates.append(symbol)
+
+    if str(currency or "").upper() == "CAD" and re.fullmatch(r"[A-Z0-9]+", ticker_upper):
+        for suffix in ("TO", "V", "NE"):
+            _add(f"{ticker_upper}.{suffix}")
 
     _add(ticker_upper)
 
@@ -85,12 +91,27 @@ def _needs_yfinance_company_refresh(basic_info: Dict[str, Any], ticker_upper: st
     return False
 
 
-def _yfinance_first_valid_info(ticker_upper: str) -> Optional[Dict[str, Any]]:
+def _security_currency(ticker_upper: str, supabase_client) -> Optional[str]:
+    """Currency on the securities row, or None when unknown."""
+    if not supabase_client:
+        return None
+    try:
+        rows = supabase_client.supabase.table("securities")\
+            .select("currency").eq("ticker", ticker_upper).limit(1).execute().data
+        return rows[0].get("currency") if rows else None
+    except Exception as e:
+        logger.warning("Could not read currency for %s: %s", ticker_upper, e)
+        return None
+
+
+def _yfinance_first_valid_info(
+    ticker_upper: str, currency: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     """First Yahoo Finance ``info`` dict for ticker_upper that includes ``symbol``."""
     try:
         import yfinance as yf
 
-        yf_candidates = _get_yfinance_ticker_candidates(ticker_upper)
+        yf_candidates = _get_yfinance_ticker_candidates(ticker_upper, currency)
         logger.info(
             "Yahoo Finance lookup for %s candidates: %s",
             ticker_upper,
@@ -410,7 +431,9 @@ def _fetch_basic_info(ticker_upper: str, supabase_client) -> Dict[str, Any]:
                         "Re-fetching %s from Yahoo Finance (placeholder or missing company_name)",
                         ticker_upper,
                     )
-                    info_refresh = _yfinance_first_valid_info(ticker_upper)
+                    info_refresh = _yfinance_first_valid_info(
+                        ticker_upper, result["basic_info"].get("currency")
+                    )
                     if info_refresh and info_refresh.get("symbol"):
                         yf_row = _securities_row_fields_from_yfinance(
                             info_refresh, ticker_upper
@@ -515,7 +538,7 @@ def _fetch_basic_info(ticker_upper: str, supabase_client) -> Dict[str, Any]:
                 "Re-fetching %s from Yahoo Finance due to incomplete sector/industry/PE",
                 ticker_upper,
             )
-            info = _yfinance_first_valid_info(ticker_upper)
+            info = _yfinance_first_valid_info(ticker_upper, result['basic_info'].get('currency'))
 
             if info and info.get('symbol'):
                 sector = result['basic_info'].get('sector') or info.get('sector') or info.get('sectorDisp') or info.get('sectorKey')
@@ -1083,7 +1106,9 @@ def get_ticker_price_history(
                 f"charts will use unadjusted Yahoo prices"
             )
             prepare_unadjusted_yahoo_history = None
-        yf_candidates = _get_yfinance_ticker_candidates(ticker_upper)
+        yf_candidates = _get_yfinance_ticker_candidates(
+            ticker_upper, _security_currency(ticker_upper, supabase_client)
+        )
         logger.info(
             f"Fetching {ticker_upper} price history from Yahoo Finance candidates: {yf_candidates} (last {days} days)"
         )

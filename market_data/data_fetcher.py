@@ -516,7 +516,20 @@ class MarketDataFetcher:
         successful_strategy = None
         failed_strategies = []
         
+        cad_without_suffix = (
+            getattr(self, '_portfolio_currency_cache', {}).get(ticker.upper()) == 'CAD'
+            and not ticker.endswith(('.TO', '.V', '.CN'))
+        )
+        checked_listing = False
+
         for strategy_name, fetch_func in fetch_strategies:
+            # The bare symbol of a Toronto listing is usually a different US security (NXTG.TO is
+            # $20, NXTG is US$123). No price is better: callers carry the last one forward.
+            if cad_without_suffix and not checked_listing and not strategy_name.startswith('yahoo-ca'):
+                checked_listing = True
+                if self._may_have_canadian_listing(ticker):
+                    logger.warning(f"{ticker}: no price from its Canadian listing; not using the US symbol")
+                    return FetchResult(pd.DataFrame(), "empty")
             try:
                 result = fetch_func()
                 if not result.df.empty:
@@ -675,6 +688,27 @@ class MarketDataFetcher:
             logger.debug(f"Yahoo fetch failed for {ticker}: {e}")
 
         return FetchResult(pd.DataFrame(), "empty")
+
+    def _may_have_canadian_listing(self, ticker: str) -> bool:
+        """False only when Yahoo positively does not know the symbol in Toronto or on the Venture.
+
+        An outage counts as True, because it says nothing about whether the listing exists.
+        """
+        import yfinance as yf
+        from yfinance.exceptions import YFTickerMissingError
+
+        for suffix in ('TO', 'V'):
+            try:
+                yf.Ticker(f"{ticker}.{suffix}").history(period="1mo", raise_errors=True)
+                return True
+            except YFTickerMissingError as e:
+                # Yahoo's 404 for a symbol it has never heard of. Other gaps are temporary.
+                if "No data found" not in str(e):
+                    return True
+            except Exception as e:
+                logger.debug(f"Could not check {ticker}.{suffix}: {e}")
+                return True
+        return False
 
     def _fetch_yahoo_data_retry_period(self, ticker: str, period: str) -> FetchResult:
         """Retry Yahoo Finance fetch using period instead of date range."""

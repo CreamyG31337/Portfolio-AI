@@ -4667,8 +4667,16 @@ def api_ticker_external_links():
 
         exchange = request.args.get('exchange', None)
 
-        from ticker_utils import get_ticker_external_links
-        links = get_ticker_external_links(ticker, exchange=exchange)
+        from flask_data_utils import get_supabase_client_flask
+        from ticker_utils import (
+            _get_yfinance_ticker_candidates,
+            _security_currency,
+            get_ticker_external_links,
+        )
+        # Canadian holdings stored without a suffix (XHAK) need it to reach the right page.
+        currency = _security_currency(ticker, get_supabase_client_flask())
+        listing = _get_yfinance_ticker_candidates(ticker, currency)[0]
+        links = get_ticker_external_links(listing, exchange=exchange)
 
         return jsonify(links)
     except Exception as e:

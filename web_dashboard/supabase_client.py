@@ -393,7 +393,7 @@ class SupabaseClient:
                     from web_dashboard.ticker_utils import _get_yfinance_ticker_candidates
 
                     info = None
-                    for yf_symbol in _get_yfinance_ticker_candidates(ticker):
+                    for yf_symbol in _get_yfinance_ticker_candidates(ticker, currency):
                         try:
                             candidate = yf.Ticker(yf_symbol).info
                             if candidate and candidate.get("symbol"):
