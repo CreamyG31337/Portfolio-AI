@@ -401,6 +401,37 @@
     }
 
 
+    /* AI Assistant answers: rendered Markdown, so the elements carry no classes of their own. */
+    .chat-prose {
+        @apply leading-relaxed break-words text-text-primary;
+    }
+    .chat-prose > :first-child { @apply mt-0; }
+    .chat-prose > :last-child { @apply mb-0; }
+    .chat-prose p,
+    .chat-prose ul,
+    .chat-prose ol,
+    .chat-prose pre,
+    .chat-prose blockquote,
+    .chat-prose .overflow-x-auto { @apply my-3; }
+    .chat-prose h1,
+    .chat-prose h2 { @apply mt-6 mb-2 text-lg font-semibold; }
+    .chat-prose h3,
+    .chat-prose h4,
+    .chat-prose h5,
+    .chat-prose h6 { @apply mt-5 mb-1.5 text-base font-semibold; }
+    .chat-prose ul { @apply list-disc pl-6; }
+    .chat-prose ol { @apply list-decimal pl-6; }
+    .chat-prose li { @apply my-1; }
+    .chat-prose a { @apply text-accent underline underline-offset-2; }
+    .chat-prose hr { @apply my-5 border-border; }
+    .chat-prose blockquote { @apply border-l-2 border-border pl-4 text-text-secondary; }
+    .chat-prose code { @apply rounded bg-dashboard-surface px-1 py-0.5 font-mono text-[0.9em]; }
+    .chat-prose pre { @apply overflow-x-auto rounded-lg border border-border bg-dashboard-surface p-3; }
+    .chat-prose pre code { @apply bg-transparent p-0; }
+    .chat-prose table { @apply w-full border-collapse text-sm tabular-nums; }
+    .chat-prose th { @apply border-b border-border px-3 py-2 text-left font-semibold whitespace-nowrap; }
+    .chat-prose td { @apply border-b border-border/60 px-3 py-2 align-top; }
+
     /* Standardized button group item */
     .btn-group-item {
         @apply px-4 py-2 text-sm font-medium border-border bg-dashboard-surface hover:bg-dashboard-surface-alt focus:z-10 focus:ring-2 focus:ring-accent focus:text-accent transition-colors duration-200;

@@ -4,8 +4,6 @@ from flask import (
     request,
     session,
     jsonify,
-    Response,
-    stream_with_context,
     copy_current_request_context,
     has_request_context,
 )
@@ -39,7 +37,6 @@ from ai_context_builder import (
 from ollama_client import load_model_config, check_ollama_health, list_available_models
 from searxng_client import check_searxng_health, get_searxng_client
 from chat_context import ContextItemType
-from ai_chat_handler import ChatHandler
 
 logger = logging.getLogger(__name__)
 
@@ -1210,172 +1207,4 @@ def api_ai_portfolio_intelligence():
     
     except Exception as e:
         logger.error(f"Error checking portfolio news: {e}", exc_info=True)
-        return jsonify({"error": str(e)}), 500
-
-@ai_bp.route('/api/v2/ai/chat/session', methods=['GET'])
-@require_auth
-def api_ai_chat_session():
-    """Load persisted AI Assistant transcript for the current user + fund."""
-    try:
-        from ai_assistant_session import load_chat
-
-        user_id = get_user_id_flask()
-        if not user_id:
-            return jsonify({"error": "User not authenticated"}), 401
-        fund = (request.args.get("fund") or "").strip()
-        if not fund:
-            return jsonify({"error": "fund is required"}), 400
-        try:
-            from ai_assistant_clients import user_can_access_fund
-
-            if not user_can_access_fund(fund):
-                return jsonify({"error": "Fund not accessible"}), 403
-        except Exception:
-            # Fall through — service still scopes by user_id.
-            pass
-        data = load_chat(user_id, fund)
-        return jsonify({"ok": True, **data})
-    except Exception as e:
-        logger.error("api_ai_chat_session failed: %s", e, exc_info=True)
-        return jsonify({"error": str(e)}), 500
-
-
-@ai_bp.route('/api/v2/ai/chat/append', methods=['POST'])
-@require_auth
-def api_ai_chat_append():
-    """Append completed turns (or replace with a capped full list) for user+fund."""
-    try:
-        from ai_assistant_session import append_turns, replace_messages
-
-        user_id = get_user_id_flask()
-        if not user_id:
-            return jsonify({"error": "User not authenticated"}), 401
-        data = request.get_json(silent=True) or {}
-        fund = str(data.get("fund") or "").strip()
-        if not fund:
-            return jsonify({"error": "fund is required"}), 400
-        try:
-            from ai_assistant_clients import user_can_access_fund
-
-            if not user_can_access_fund(fund):
-                return jsonify({"error": "Fund not accessible"}), 403
-        except Exception:
-            pass
-        from user_preferences import get_user_ai_model
-        model = data.get("model") or get_user_ai_model()
-        # Prefer append of new turns; accept full messages[] replace from client.
-        if isinstance(data.get("turns"), list) and data.get("turns"):
-            out = append_turns(user_id, fund, data["turns"], model=model)
-        elif isinstance(data.get("messages"), list):
-            out = replace_messages(user_id, fund, data["messages"], model=model)
-        else:
-            return jsonify({"error": "turns or messages required"}), 400
-        return jsonify({"ok": True, **out})
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        logger.error("api_ai_chat_append failed: %s", e, exc_info=True)
-        return jsonify({"error": str(e)}), 500
-
-
-@ai_bp.route('/api/v2/ai/chat/clear', methods=['POST'])
-@require_auth
-def api_ai_chat_clear():
-    """Clear persisted transcript for user+fund and reset WebAI disk session."""
-    try:
-        from ai_assistant_session import clear_chat, reset_webai_session
-
-        user_id = get_user_id_flask()
-        if not user_id:
-            return jsonify({"error": "User not authenticated"}), 401
-        data = request.get_json(silent=True) or {}
-        fund = str(data.get("fund") or request.args.get("fund") or "").strip()
-        if not fund:
-            return jsonify({"error": "fund is required"}), 400
-        try:
-            from ai_assistant_clients import user_can_access_fund
-
-            if not user_can_access_fund(fund):
-                return jsonify({"error": "Fund not accessible"}), 403
-        except Exception:
-            pass
-        clear_chat(user_id, fund)
-        reset_webai_session(user_id)
-        return jsonify({"ok": True, "fund": fund, "messages": []})
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        logger.error("api_ai_chat_clear failed: %s", e, exc_info=True)
-        return jsonify({"error": str(e)}), 500
-
-
-@ai_bp.route('/api/v2/ai/chat', methods=['POST'])
-@require_auth
-def api_ai_chat():
-    """Handle chat message and stream AI response"""
-    try:
-        user_id = get_user_id_flask()
-        if not user_id:
-            return jsonify({"error": "User not authenticated"}), 401
-        
-        data = request.get_json()
-        user_query = data.get('query', '')
-        from user_preferences import get_user_ai_model
-        model = data.get('model') or get_user_ai_model()
-        fund = data.get('fund')
-        context_items = data.get('context_items', [])
-        conversation_history = data.get('conversation_history', [])
-        search_results = data.get('search_results')
-        repository_articles = data.get('repository_articles')
-        
-        if not user_query:
-            return jsonify({"error": "Query is required"}), 400
-        
-        # Use pre-built context string if provided, otherwise build it
-        context_string = data.get('context_string', '')
-        
-        # Backend protection: If first message and context is empty, wait briefly
-        is_first_message = len(conversation_history) <= 1
-        if is_first_message and not context_string and not context_items:
-            logger.warning("First message with empty context, waiting for context to be available...")
-            import time
-            # Wait up to 5 seconds for context items
-            for attempt in range(50):  # 50 * 100ms = 5 seconds
-                if 'ai_context_items' in session and session['ai_context_items']:
-                    context_items = session['ai_context_items']
-                    logger.info(f"Backend found {len(context_items)} context items after waiting")
-                    break
-                time.sleep(0.1)
-            
-            if not context_items:
-                logger.warning("No context available after waiting, proceeding without context")
-        
-        # Build context if not provided
-        if not context_string and context_items:
-            handler = ChatHandler(user_id=user_id, model=model, fund=fund)
-            options = {
-                'include_price_volume': data.get('include_price_volume', True),
-                'include_fundamentals': data.get('include_fundamentals', True),
-                'include_insider_trades': data.get('include_insider_trades', True),
-                'include_congress_trades': data.get('include_congress_trades', True),
-                'include_etf_trades': data.get('include_etf_trades', True)
-            }
-            context_string = handler.build_context(context_items, options)
-        
-        # Extract include_search preference (defaults to True for backward compatibility)
-        include_search = data.get('include_search', True)
-        
-        # Use ChatHandler to route to appropriate backend
-        handler = ChatHandler(user_id=user_id, model=model, fund=fund)
-        return handler.handle_chat(
-            query=user_query,
-            context_string=context_string,
-            conversation_history=conversation_history,
-            search_results=search_results,
-            repository_articles=repository_articles,
-            include_search=include_search
-        )
-    
-    except Exception as e:
-        logger.error(f"Error in chat endpoint: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500

@@ -44,7 +44,9 @@ def _tool_detail(name: str, args_raw: Any) -> str:
 class ChatHandler:
     """Orchestrates AI chat across multiple backends (WebAI, GLM, Ollama)"""
 
-    def __init__(self, user_id: str, model: str, fund: str | None = None):
+    def __init__(
+        self, user_id: str, model: str, fund: str | None = None, session_id: str | None = None
+    ):
         """
         Initialize ChatHandler.
 
@@ -52,8 +54,10 @@ class ChatHandler:
             user_id: User ID for session management
             model: Model name (e.g., 'gemini-2.0-flash-exp', 'llama3.2:3b', 'glm-4-plus')
             fund: Optional fund name for context building
+            session_id: Conversation id, for backends that keep their own history (WebAI)
         """
         self.user_id = user_id
+        self.session_id = session_id or user_id
         if not model:
             try:
                 from user_preferences import get_user_ai_model
@@ -368,7 +372,7 @@ class ChatHandler:
             # Create session with system prompt (creates versioned Gem)
             logger.info(f"Creating WebAI session for model: {self.model}")
             webai_session = PersistentConversationSession(
-                session_id=self.user_id,
+                session_id=self.session_id,
                 cookies_file=cookie_file,
                 auto_refresh=False,
                 model=self.model,
