@@ -2,7 +2,7 @@
 
 {% block title %}Congress Trades - Portfolio Dashboard{% endblock %}
 {% block page_title %}🏛️ Congress Trades{% endblock %}
-{% block page_subtitle %}Track the 'Smart Money' by monitoring stock disclosures from US Congress members{% endblock %}
+{% block page_subtitle %}Track the 'Smart Money' by monitoring stock disclosures from Congress and the president{% endblock %}
 
 {% block extra_head %}
 <!-- AgGrid Community Edition -->
@@ -32,14 +32,86 @@
 <!-- Description -->
 <div class="bg-dashboard-surface border border-border rounded-lg p-4 mb-6">
     <p class="text-sm text-text-primary">
-        <strong>Track the 'Smart Money'</strong> by monitoring stock disclosures from US Congress members. Our
-        proprietary <strong>Conflict Score</strong> highlights suspicious trades where politicians buy stocks regulated
-        by their own committees—often a leading indicator for upcoming government contracts or legislation.
+        Stock trades disclosed by members of Congress and the president. An AI gives each trade a
+        <strong>conflict score</strong> from 0 to 1: how much the company depends on decisions that person helps make,
+        through their committees or, for the president, through executive power.
     </p>
     <p class="text-xs text-text-secondary mt-2">
         <em>Note: Data is based on public disclosures which may be delayed by up to 45 days.</em>
     </p>
 </div>
+
+<!-- Politician Ranking -->
+<section id="politician-ranking" class="bg-dashboard-surface rounded-lg shadow-xs p-6 mb-6 border border-border">
+    <div class="flex flex-wrap items-end justify-between gap-4 mb-2">
+        <h2 class="text-xl font-bold text-text-primary">Politicians by conflict score</h2>
+        <div class="flex flex-wrap gap-3 text-sm">
+            <label class="text-text-secondary">Chamber
+                <select name="ranking-chamber" class="ml-1 border border-border bg-dashboard-surface-alt rounded-lg py-1 text-sm text-text-primary">
+                    <option value="">All</option>
+                    <option>House</option>
+                    <option>Senate</option>
+                    <option>Executive</option>
+                </select>
+            </label>
+            <label class="text-text-secondary">Trades from
+                <select name="ranking-period" class="ml-1 border border-border bg-dashboard-surface-alt rounded-lg py-1 text-sm text-text-primary">
+                    <option value="all">All time</option>
+                    <option value="2y">Last 2 years</option>
+                    <option value="1y">Last year</option>
+                </select>
+            </label>
+            <label class="text-text-secondary">At least
+                <select name="ranking-minimum" class="ml-1 border border-border bg-dashboard-surface-alt rounded-lg py-1 text-sm text-text-primary">
+                    <option value="1">1 scored trade</option>
+                    <option value="5" selected>5 scored trades</option>
+                    <option value="10">10 scored trades</option>
+                    <option value="25">25 scored trades</option>
+                </select>
+            </label>
+        </div>
+    </div>
+    <p class="text-sm text-text-secondary mb-4 max-w-3xl">
+        The rating (0 to 100) averages the AI conflict score of each person's trades. Larger trades count for more, and
+        people with few trades are pulled toward the average. High-conflict trades score 0.70 or more. The scores are an
+        AI's opinion, not evidence of wrongdoing. The president has no committees, so those trades are judged on
+        executive power instead.
+    </p>
+    <p data-status class="py-6 text-sm text-text-secondary" role="status">Loading the ranking.</p>
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm text-text-primary" hidden>
+            <thead>
+                <tr class="text-left text-text-secondary border-b border-border">
+                    <th scope="col" class="py-2 pr-4 font-medium">#</th>
+                    <th scope="col" data-sort="politician" class="py-2 pr-4 text-left">
+                        <button type="button" class="font-medium hover:text-text-primary">Politician <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="rating" class="py-2 pr-4 text-right">
+                        <button type="button" class="font-medium hover:text-text-primary">Rating <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="high_trades" class="py-2 pr-4 text-right">
+                        <button type="button" class="font-medium hover:text-text-primary">High-conflict trades <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="high_pct" class="py-2 pr-4 text-right">
+                        <button type="button" class="font-medium hover:text-text-primary">Share <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="high_dollars" class="py-2 pr-4 text-right">
+                        <button type="button" class="font-medium hover:text-text-primary">Est. value <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="scored" class="py-2 pr-4 text-right">
+                        <button type="button" class="font-medium hover:text-text-primary">Scored <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" data-sort="last_trade" class="py-2 pr-4 text-left">
+                        <button type="button" class="font-medium hover:text-text-primary">Last trade <span data-arrow class="inline-block w-3 text-xs"></span></button>
+                    </th>
+                    <th scope="col" class="py-2 pr-4 font-medium">Main tickers</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <button data-more type="button" class="btn-outline mt-4 text-sm" hidden>Show all</button>
+</section>
 
 <!-- Filters Sidebar (Desktop) and Top Bar (Mobile) -->
 <div class="bg-dashboard-surface rounded-lg shadow-xs p-4 mb-6 border border-border">
@@ -118,7 +190,7 @@
                         <option value="Medium Risk (0.3-0.7)" {% if current_score_filter=='Medium Risk (0.3-0.7)'
                             %}selected{% endif %}>Medium Risk (0.3-0.7)</option>
                         <option value="Low Risk (<0.3)" {% if current_score_filter=='Low Risk (<0.3)' %}selected{% endif
-                            %}>Low Risk (<0.3)< /option>
+                            %}>Low Risk (<0.3)</option>
                     </select>
                 </div>
             </div>
@@ -216,7 +288,7 @@
 <!-- Summary Statistics -->
 <div class="bg-dashboard-surface rounded-lg shadow-xs p-6 mb-6 border border-border">
     <h2 class="text-xl font-bold mb-4 text-text-primary">📊 Summary Statistics</h2>
-    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-4">
+    <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-9 gap-4">
         <div class="bg-dashboard-surface-alt rounded-lg p-4">
             <div id="stat-total-trades" class="text-2xl font-bold text-text-primary">
                 <i class="fas fa-spinner fa-spin text-text-tertiary"></i>
@@ -240,6 +312,12 @@
                 <i class="fas fa-spinner fa-spin text-text-tertiary"></i>
             </div>
             <div class="text-sm text-text-secondary">Senate</div>
+        </div>
+        <div class="bg-dashboard-surface-alt rounded-lg p-4">
+            <div id="stat-executive" class="text-2xl font-bold text-text-primary">
+                <i class="fas fa-spinner fa-spin text-text-tertiary"></i>
+            </div>
+            <div class="text-sm text-text-secondary">Executive</div>
         </div>
         <div class="bg-dashboard-surface-alt rounded-lg p-4">
             <div id="stat-buy-sell" class="text-2xl font-bold text-text-primary">
@@ -467,5 +545,6 @@
     });
 </script>
 
+<script type="module" src="/assets/js/congress_ranking.js?v={{ build_timestamp|default('dev')|replace(' ', '')|replace(':', '') }}"></script>
 <script type="module" src="/assets/js/congress_trades.js?v={{ build_timestamp|default('dev')|replace(' ', '')|replace(':', '') }}"></script>
 {% endblock %}

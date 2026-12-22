@@ -94,6 +94,8 @@ interface AgGridColumnDef {
     pinned?: string;
     cellRenderer?: any;
     sortable?: boolean;
+    sort?: 'asc' | 'desc';
+    sortingOrder?: ('asc' | 'desc' | null)[];
     filter?: boolean;
     hide?: boolean;
     editable?: boolean;
@@ -144,6 +146,7 @@ interface CongressTradeStats {
     total_trades: number;
     analyzed_count: number;
     house_count: number;
+    executive_count: number;
     senate_count: number;
     purchase_count: number;
     sale_count: number;
@@ -825,6 +828,7 @@ const SORTABLE_FIELDS: Record<string, string> = {
     Type: 'type',
     Amount: 'amount',
     Return: 'pct_change',
+    Score: 'conflict_score',
     Owner: 'owner'
 };
 
@@ -893,8 +897,8 @@ export function initializeCongressTradesGrid(tradesData: CongressTrade[]): void 
         {
             field: 'Ticker',
             headerName: 'Ticker',
-            width: 95,
-            minWidth: 90,
+            width: 150,
+            minWidth: 140,
             suppressSizeToFit: true,
             pinned: 'left',
             cellRenderer: TickerCellRenderer,
@@ -916,6 +920,18 @@ export function initializeCongressTradesGrid(tradesData: CongressTrade[]): void 
             flex: 1.8,
             sortable: true,
             filter: true
+        },
+        {
+            field: 'Score',
+            headerName: 'Score',
+            width: 120,
+            minWidth: 130,
+            suppressSizeToFit: true,
+            sortable: true,
+            sort: new URLSearchParams(window.location.search).get('sort') === 'Score' ? 'desc' : undefined,
+            sortingOrder: ['desc', 'asc', null],
+            filter: true,
+            cellRenderer: ScoreCellRenderer
         },
         {
             field: 'Chamber',
@@ -1013,16 +1029,6 @@ export function initializeCongressTradesGrid(tradesData: CongressTrade[]): void 
                 }
                 getGui() { return this.eGui; }
             }
-        },
-        {
-            field: 'Score',
-            headerName: 'Score',
-            width: 120,
-            minWidth: 130,
-            suppressSizeToFit: true,
-            sortable: false,
-            filter: true,
-            cellRenderer: ScoreCellRenderer
         },
         {
             field: 'Owner',
@@ -1175,6 +1181,7 @@ async function fetchStats(): Promise<void> {
         setText('stat-total-trades', stats.total_trades.toString());
         setText('stat-analyzed', `${stats.analyzed_count}/${stats.total_trades}`);
         setText('stat-house', stats.house_count.toString());
+        setText('stat-executive', stats.executive_count.toString());
         setText('stat-senate', stats.senate_count.toString());
         setText('stat-buy-sell', `${stats.purchase_count}/${stats.sale_count}`);
         setText('stat-tickers', stats.unique_tickers_count.toString());

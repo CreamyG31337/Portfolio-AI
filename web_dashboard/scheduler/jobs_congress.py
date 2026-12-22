@@ -571,17 +571,30 @@ def _run_analyze_congress_trades_enqueue_mode(job_id: str, start_time: float) ->
 
     try:
         client = SupabaseClient(use_service_role=True)
-        resp = (
-            client.supabase.table("congress_trades")
-            .select("id")
-            .is_("conflict_score", "null")
-            .neq("quality_status", "garbage")
-            .order("transaction_date", desc=True)
-            .order("id", desc=True)
-            .limit(batch_size)
-            .execute()
-        )
-        trade_ids = [int(r["id"]) for r in (resp.data or [])]
+        def unscored(limit: int, amounts: Optional[list[str]] = None) -> list[int]:
+            query = (
+                client.supabase.table("congress_trades")
+                .select("id")
+                .is_("conflict_score", "null")
+                .neq("quality_status", "garbage")
+            )
+            if amounts:
+                query = query.in_("amount", amounts)
+            rows = (
+                query.order("transaction_date", desc=True)
+                .order("id", desc=True)
+                .limit(limit)
+                .execute()
+            ).data
+            return [int(r["id"]) for r in rows or []]
+
+        # Half of each batch goes to trades over $100,000, so a bulk import of small ones (the
+        # president's filings bring thousands) does not hold up the trades that matter most.
+        from scheduler.jobs_congress_positions import AMOUNT_MIDPOINTS
+
+        large = [amount for amount, dollars in AMOUNT_MIDPOINTS.items() if dollars > 100_000]
+        first = unscored(batch_size // 2, large)
+        trade_ids = list(dict.fromkeys([*first, *unscored(batch_size)]))[:batch_size]
         if not trade_ids:
             duration_ms = int((time.time() - start_time) * 1000)
             message = "No unscored trades to enqueue"

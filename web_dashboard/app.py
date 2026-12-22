@@ -857,6 +857,13 @@ except Exception as e:
     logger.error(f"Failed to register Color Test Blueprint: {e}", exc_info=True)
 
 try:
+    from routes.congress_routes import congress_bp
+    app.register_blueprint(congress_bp)
+    logger.info("Registered Congress Blueprint")
+except Exception as e:
+    logger.error(f"Failed to register Congress Blueprint: {e}", exc_info=True)
+
+try:
     from routes.ai_routes import ai_bp
     app.register_blueprint(ai_bp)
     from routes.ai_conversation_routes import ai_conversation_bp
@@ -4822,6 +4829,7 @@ def get_congress_trades_cached(
             "Type": "type",
             "Amount": "amount",
             "Return": "pct_change",
+            "Score": "conflict_score",
             "Owner": "owner"
         }
         sort_column = sort_map.get(sort_by or "", "transaction_date")
@@ -4845,7 +4853,7 @@ def get_congress_trades_cached(
             all_trades = fetch_all_rows(
                 _supabase_client,
                 "congress_trades_enriched",
-                select="id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change",
+                select="id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change, conflict_score",
                 apply_query=apply_filters,
                 order="transaction_date",
                 order_desc=True,
@@ -4901,7 +4909,7 @@ def get_congress_trades_cached(
                     return value or ""
                 if sort_column == "amount":
                     return _parse_amount_max(value)
-                if sort_column == "pct_change":
+                if sort_column in ("pct_change", "conflict_score"):
                     try:
                         return float(value) if value is not None else None
                     except (ValueError, TypeError):
@@ -4935,7 +4943,7 @@ def get_congress_trades_cached(
 
         # Get paginated data
         query = _supabase_client.supabase.table("congress_trades_enriched").select(
-            "id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change"
+            "id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change, conflict_score"
         )
         query = apply_filters(query)
         query = query.order(sort_column, desc=(sort_direction == "desc"), nullsfirst=sort_nullsfirst).order(
@@ -5426,6 +5434,7 @@ def _get_congress_trades_stats_cached(
 
                 futures['house'] = executor.submit(_get_sb_count, 'chamber', 'House')
                 futures['senate'] = executor.submit(_get_sb_count, 'chamber', 'Senate')
+                futures['executive'] = executor.submit(_get_sb_count, 'chamber', 'Executive')
                 futures['purchase'] = executor.submit(_get_sb_count, 'type', 'Purchase')
                 futures['sale'] = executor.submit(_get_sb_count, 'type', None, ['Sale', 'Sale (Full)', 'Sale (Partial)'])
 
@@ -5483,14 +5492,16 @@ def _get_congress_trades_stats_cached(
             # 2. Collect Counts
             house_count = 0
             senate_count = 0
+            executive_count = 0
             purchase_count = 0
             sale_count = 0
-            for key in ['house', 'senate', 'purchase', 'sale']:
+            for key in ['house', 'senate', 'executive', 'purchase', 'sale']:
                 if key in futures:
                     try:
                         val = futures[key].result()
                         if key == 'house': house_count = val
                         elif key == 'senate': senate_count = val
+                        elif key == 'executive': executive_count = val
                         elif key == 'purchase': purchase_count = val
                         elif key == 'sale': sale_count = val
                     except Exception as e:
@@ -5564,6 +5575,7 @@ def _get_congress_trades_stats_cached(
         if not use_fast_counts:
             house_count = sum(1 for r in final_trades if r.get('chamber') == 'House')
             senate_count = sum(1 for r in final_trades if r.get('chamber') == 'Senate')
+            executive_count = sum(1 for r in final_trades if r.get('chamber') == 'Executive')
             purchase_count = sum(1 for r in final_trades if r.get('type') == 'Purchase')
             sale_count = sum(1 for r in final_trades if r.get('type') in ('Sale', 'Sale (Full)', 'Sale (Partial)'))
 
@@ -5588,6 +5600,7 @@ def _get_congress_trades_stats_cached(
             "analyzed_count": analyzed_count,
             "house_count": house_count,
             "senate_count": senate_count,
+            "executive_count": executive_count,
             "purchase_count": purchase_count,
             "sale_count": sale_count,
             "unique_tickers_count": len(unique_tickers),
