@@ -124,15 +124,14 @@ class EmailTradeParser:
             # Normalize action
             action = self._normalize_action(action)
             
-            # Normalize ticker symbol based on currency and price context
-            symbol = normalize_ticker_symbol(symbol, currency, price)
-            
             # Use provided timestamp or current time
             if not timestamp:
                 timestamp = get_current_trading_time()
             else:
                 # Convert to PDT for consistent formatting
                 timestamp = self._convert_to_pdt(timestamp)
+
+            symbol = normalize_ticker_symbol(symbol, currency, price, timestamp.date())
             
             # Calculate cost basis if not provided
             calculated_cost = shares * price

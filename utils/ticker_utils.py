@@ -8,12 +8,16 @@ to intelligently detect Canadian vs US stocks.
 import re
 import logging
 from typing import Optional, Union, List, Dict
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
 # Cache for ticker corrections to avoid repeated API calls
 TICKER_CORRECTION_CACHE = {}
+
+#: How far a trade price may be from that day's close and still be the same security.
+LISTING_PRICE_TOLERANCE = 0.25
 
 
 def normalize_ticker_for_yahoo(ticker: str) -> str:
@@ -274,27 +278,41 @@ def lookup_ticker_suffix_candidates(ticker: str, currency: Optional[str] = None)
         return []
 
 
-def normalize_ticker_symbol(ticker: str, currency: str = "CAD", buy_price: Union[float, Decimal, None] = None) -> str:
-    """Normalize ticker symbol using intelligent detection.
-    
-    Args:
-        ticker: Raw ticker symbol from user input
-        currency: Currency code (CAD or USD) - used as hint
-        buy_price: Optional buy price for context clues
-        
-    Returns:
-        Normalized ticker symbol with appropriate suffix
-        
-    Examples:
-        normalize_ticker_symbol("VEE", "CAD", 44.59) -> "VEE.TO"
-        normalize_ticker_symbol("AAPL", "USD", 150.0) -> "AAPL"
-        normalize_ticker_symbol("VEE.TO", "CAD") -> "VEE.TO"  # Already normalized
+def normalize_ticker_symbol(
+    ticker: str,
+    currency: Optional[str],
+    price: Union[float, Decimal, None],
+    traded_on: Optional[date] = None,
+) -> str:
+    """The symbol to store for a trade: Canadian listings always carry their suffix.
+
+    A bare symbol often belongs to a different US security (ARE is Alexandria in New York and
+    ARE.TO is Aecon), so storing it bare breaks prices, dividends and the ticker page. CAD alone
+    does not prove a Canadian listing, since brokers also settle US trades in CAD. The suffix is
+    added only when the Canadian listing traded near ``price`` that day; otherwise the symbol is
+    returned as given.
     """
-    if not ticker:
-        return ticker
-    
-    # Use the intelligent detection function
-    return detect_and_correct_ticker(ticker, buy_price)
+    symbol = (ticker or "").upper().strip()
+    if str(currency or "").upper() != "CAD" or not price or not re.fullmatch(r"[A-Z0-9]+", symbol):
+        return symbol
+
+    import yfinance as yf
+
+    day = traded_on or datetime.now(timezone.utc).date()
+    for suffix in (".TO", ".V", ".NE"):
+        try:
+            history = yf.Ticker(symbol + suffix).history(
+                start=day - timedelta(days=7), end=day + timedelta(days=1), auto_adjust=False
+            )
+        except Exception as e:
+            logger.warning("Could not check %s%s: %s", symbol, suffix, e)
+            continue
+        closes = history["Close"].dropna() if not history.empty else history
+        if len(closes) and abs(float(price) / float(closes.iloc[-1]) - 1) <= LISTING_PRICE_TOLERANCE:
+            logger.info("Storing %s as %s%s", symbol, symbol, suffix)
+            return symbol + suffix
+    logger.warning("%s is in CAD but matches no Canadian listing at %s; kept as is", symbol, price)
+    return symbol
 
 
 def is_canadian_ticker(ticker: str) -> bool:

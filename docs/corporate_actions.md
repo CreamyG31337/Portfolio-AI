@@ -125,7 +125,7 @@ provider's history is unadjusted.
 
 Not a corporate action, recorded here because it touched the same rows. An audit of every
 snapshot day against `trade_log` found holes left by interrupted backfills (2026-06-27 and
-2026-11-17) and US holidays. `web_dashboard/scripts/repair_snapshot_gaps_20261222.py`:
+2026-11-17) and US holidays. A one-off script, not kept in the repo, made these changes:
 
 - RRSP: 293 rows added on 2026-03-25, 26, 27, 30 and 2026-04-06, 07.
 - RRSP: ITA and MNST put on the post-split basis for 2026-03-30 to 2026-04-02 (7 rows).

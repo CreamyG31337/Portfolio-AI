@@ -113,6 +113,13 @@ Run the right test suite based on what you're changing (both suites use the root
 - Catch-up after outage: `python web_dashboard/scripts/backfill_etf_sector_meta.py` — see `docs/ETF_SECTOR_META_OPS.md`
 - ETF job details: `docs/ETF_AI_ANALYSIS_SYSTEM.md`
 
+## Ticker Symbols (CRITICAL for imports)
+
+- Canadian listings are always stored with their Yahoo suffix (`XHAK.TO`, `WEB.V`). The bare symbol is often a different US security: `ARE` is Alexandria, `ARE.TO` is Aecon.
+- Anything that writes trades must pass the symbol through `utils.ticker_utils.normalize_ticker_symbol(ticker, currency, price, traded_on)`. This includes one-off import scripts.
+- CAD alone does not prove a Canadian listing, because brokers settle US trades in CAD too. The function compares the trade price with the Canadian listing's price that day.
+- Never write rules, scripts or migrations that name a particular user's fund. One-off data repairs stay out of the repo.
+
 ## Database Schema
 
 - **Source of truth:** SQL files at `database/schema/supabase/` and `database/schema/research/` (`_init_schema.sql` ties each together). `database/archive/` is historical context only.
