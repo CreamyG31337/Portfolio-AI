@@ -117,6 +117,7 @@ Run the right test suite based on what you're changing (both suites use the root
 
 - Canadian listings are always stored with their Yahoo suffix (`XHAK.TO`, `WEB.V`). The bare symbol is often a different US security: `ARE` is Alexandria, `ARE.TO` is Aecon.
 - Anything that writes trades must pass the symbol through `utils.ticker_utils.normalize_ticker_symbol(ticker, currency, price, traded_on)`. This includes one-off import scripts.
+- The `trade_log` trigger `check_trade_symbol` refuses a CAD purchase under a bare symbol. Do not work around it: add the suffix, or enter a US-listed security in USD.
 - CAD alone does not prove a Canadian listing, because brokers settle US trades in CAD too. The function compares the trade price with the Canadian listing's price that day.
 - Never write rules, scripts or migrations that name a particular user's fund. One-off data repairs stay out of the repo.
 

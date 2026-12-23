@@ -315,6 +315,22 @@ def normalize_ticker_symbol(
     return symbol
 
 
+def symbol_problem(ticker: str, currency: Optional[str], action: str) -> Optional[str]:
+    """Why a purchase cannot be stored under this symbol, or None.
+
+    The database refuses these too (``check_trade_symbol``); this gives the reason in plain words.
+    """
+    if action == "SELL" or str(currency or "").upper() != "CAD":
+        return None
+    if not re.fullmatch(r"[A-Z0-9]+", ticker):
+        return None
+    return (
+        f"{ticker} is in CAD, but no Canadian listing matches that price and date. "
+        f"If it trades in Canada, enter the full symbol, for example {ticker}.TO. "
+        "If it is a US stock, change the currency to USD and enter the USD price."
+    )
+
+
 def is_canadian_ticker(ticker: str) -> bool:
     """Check if ticker is Canadian based on suffix.
     

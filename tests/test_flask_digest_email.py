@@ -225,13 +225,26 @@ def test_mailgun_warns_when_env_domain_overrides_db(caplog):
 
 
 def test_render_digest_thin_email_without_flask_context(app):
-    """Background jobs must render Jinja without an active app context (see scheduler)."""
+    """Background jobs must render Jinja without an active app context (see scheduler).
+
+    pytest-flask keeps a context open in the test's own thread, so this runs in another one,
+    as the scheduler does.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(1) as pool:
+        html = pool.submit(_render_outside_flask).result()
+    assert "Portfolio digest" in html
+    assert "2026-01-01" in html
+
+
+def _render_outside_flask() -> str:
     from flask import has_app_context
 
     from outbound_newsletter_pipeline import _render_digest_thin_email
 
     assert not has_app_context()
-    html = _render_digest_thin_email(
+    return _render_digest_thin_email(
         as_of="2026-01-01",
         week_label="5 trading days",
         digest_url="https://example.com/digest",
@@ -241,5 +254,3 @@ def test_render_digest_thin_email_without_flask_context(app):
         kpi_value_url=None,
         kpi_week_url=None,
     )
-    assert "Portfolio digest" in html
-    assert "2026-01-01" in html

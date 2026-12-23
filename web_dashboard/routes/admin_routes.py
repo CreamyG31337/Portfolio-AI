@@ -2660,8 +2660,11 @@ def api_submit_trade():
             if trade_dt > datetime.now() + timedelta(days=1):
                 return jsonify({"error": "Trade timestamp cannot be in the future"}), 400
 
-        from utils.ticker_utils import normalize_ticker_symbol
+        from utils.ticker_utils import normalize_ticker_symbol, symbol_problem
         ticker = normalize_ticker_symbol(ticker, currency, price, trade_dt.date())
+        problem = symbol_problem(ticker, currency, str(action or "BUY").strip().upper())
+        if problem:
+            return jsonify({"error": problem}), 400
 
         # Calculations
         cost_basis = shares * price
@@ -2855,8 +2858,11 @@ def api_update_trade(trade_id):
         except (ValueError, TypeError):
             return jsonify({"error": "Invalid timestamp format"}), 400
         
-        from utils.ticker_utils import normalize_ticker_symbol
+        from utils.ticker_utils import normalize_ticker_symbol, symbol_problem
         ticker = normalize_ticker_symbol(ticker, currency, price, trade_dt.date())
+        problem = symbol_problem(ticker, currency, str(action or "BUY").strip().upper())
+        if problem:
+            return jsonify({"error": problem}), 400
 
         # Recalculate
         cost_basis = shares * price

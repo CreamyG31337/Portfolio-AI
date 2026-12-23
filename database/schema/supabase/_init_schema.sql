@@ -69,6 +69,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i functions/backfill_preconverted_values.sql
 \i functions/calculate_daily_performance.sql
 \i functions/can_modify_data.sql
+\i functions/check_trade_symbol.sql
 \i functions/congress_trades_preserve_quality.sql
 \i functions/create_user_profile.sql
 \i functions/delete_user_safe.sql
@@ -118,6 +119,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 -- TRIGGERS
 \i triggers/trg_congress_trades_preserve_quality.sql
+\i triggers/trg_trade_log_check_symbol.sql
 \i triggers/trigger_set_portfolio_position_date_only.sql
 \i triggers/update_dividend_log_updated_at.sql
 \i triggers/update_fund_contributions_updated_at.sql

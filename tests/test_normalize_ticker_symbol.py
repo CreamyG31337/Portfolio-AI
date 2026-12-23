@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from utils.ticker_utils import normalize_ticker_symbol
+from utils.ticker_utils import normalize_ticker_symbol, symbol_problem
 
 CLOSES = {"XHAK.TO": 92.43, "AAPL.TO": 41.0, "WEB.V": 1.10}
 
@@ -55,3 +55,17 @@ def test_a_yahoo_outage_keeps_the_symbol(monkeypatch) -> None:
 
     monkeypatch.setattr("yfinance.Ticker", down)
     assert normalize_ticker_symbol("XHAK", "CAD", 92.0) == "XHAK"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "currency", "action", "refused"),
+    [
+        ("AAPL", "CAD", "BUY", True),
+        ("AAPL", "CAD", "DIVIDEND", True),
+        ("SFGYY", "CAD", "SELL", False),  # a US holding sold for CAD
+        ("AAPL", "USD", "BUY", False),
+        ("XHAK.TO", "CAD", "BUY", False),
+    ],
+)
+def test_symbol_problem(symbol, currency, action, refused) -> None:
+    assert bool(symbol_problem(symbol, currency, action)) is refused

@@ -4942,17 +4942,26 @@ def get_congress_trades_cached(
         total = count_result.count if count_result.count is not None else 0
 
         # Get paginated data
-        query = _supabase_client.supabase.table("congress_trades_enriched").select(
-            "id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change, conflict_score"
-        )
-        query = apply_filters(query)
-        query = query.order(sort_column, desc=(sort_direction == "desc"), nullsfirst=sort_nullsfirst).order(
-            "id", desc=(sort_direction == "desc")
-        )
-        query = query.range(offset, offset + limit - 1)
+        trade_columns = "id, ticker, politician, chamber, party, state, transaction_date, disclosure_date, type, amount, owner, pct_change, conflict_score"
+        if sort_column == "amount":
+            from congress_amounts import page_by_amount
 
-        result = query.execute()
-        trades = result.data or []
+            trades = page_by_amount(
+                lambda *a, **kw: apply_filters(
+                    _supabase_client.supabase.table("congress_trades_enriched").select(*a, **kw)
+                ),
+                trade_columns,
+                descending=sort_direction == "desc",
+                offset=offset,
+                limit=limit,
+            )
+        else:
+            query = _supabase_client.supabase.table("congress_trades_enriched").select(trade_columns)
+            query = apply_filters(query)
+            query = query.order(sort_column, desc=(sort_direction == "desc"), nullsfirst=sort_nullsfirst).order(
+                "id", desc=(sort_direction == "desc")
+            )
+            trades = query.range(offset, offset + limit - 1).execute().data or []
         has_more = (offset + limit) < total
 
         logger.info(f"[CongressTrades] Fetched {len(trades)} rows (offset={offset}, limit={limit}, total={total})")

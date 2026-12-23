@@ -588,6 +588,7 @@ class SupabaseClient:
                     "pnl": float(row["PnL"]),
                     "reason": reason_str,
                     "action": act,
+                    "currency": row.get("Currency") or "USD",
                 })
             
             # Insert trades (no upsert needed for trade log)
