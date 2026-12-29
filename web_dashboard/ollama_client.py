@@ -44,16 +44,6 @@ logger = logging.getLogger(__name__)
 # Default configuration from environment variables
 # Priority: Docker env vars > .env file > Python defaults
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-_explicit_ollama_model = os.getenv("OLLAMA_MODEL", "").strip()
-if _explicit_ollama_model:
-    OLLAMA_MODEL = _explicit_ollama_model
-else:
-    try:
-        from model_registry import get_primary_model
-
-        OLLAMA_MODEL = get_primary_model()
-    except ImportError:
-        OLLAMA_MODEL = "glm-5.4"
 try:
     from model_registry import OLLAMA_SUMMARIZING_DEFAULT
 except ImportError:
