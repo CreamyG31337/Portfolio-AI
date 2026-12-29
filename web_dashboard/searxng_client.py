@@ -176,7 +176,8 @@ class SearXNGClient:
                 'query': data.get('query', query),
                 'number_of_results': data.get('number_of_results') or len(results),
                 'answers': data.get('answers', []),
-                'corrections': data.get('corrections', [])
+                'corrections': data.get('corrections', []),
+                'unresponsive_engines': data.get('unresponsive_engines', [])
             }
             
         except requests.exceptions.Timeout:

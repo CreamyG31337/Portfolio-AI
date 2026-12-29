@@ -171,7 +171,7 @@ def market_research_job() -> None:
             "small cap undervalued stocks",
             "biotech stock catalysts upcoming",
             "penny stock signs of breakout",
-            "stock market spinoffs 2025",
+            f"stock market spinoffs {target_date.year}",
             "insider buying small cap stocks",
             "merger arbitrage opportunities small cap",
             # ETF / Index Rotation Tracking
@@ -191,13 +191,29 @@ def market_research_job() -> None:
         
         log_job_step(job_id, "search", f"Searching: '{base_query}'")
         logger.info(f"Fetching market news with query: '{final_query}'")
-        search_results = searxng_client.search_news(
-            query=final_query,
-            max_results=10
-        )
+        # These queries rarely match anything from the last day, so widen to a week when
+        # they don't. Articles that are already stored are skipped later.
+        for time_range in ("day", "week"):
+            search_results = searxng_client.search_news(
+                query=final_query,
+                time_range=time_range,
+                max_results=10
+            ) or {}
+            if search_results.get('results') or search_results.get('error'):
+                break
         
-        if not search_results or not search_results.get('results'):
+        if search_results.get('error'):
+            message = f"Search failed: {search_results['error']}"
+            log_job_step(job_id, "search", message, status="failed")
+            logger.error(f"❌ {message}")
+            _finalize_failure(message)
+            return
+
+        if not search_results.get('results'):
             message = "No search results found"
+            engines = [str(e[0]) for e in search_results.get('unresponsive_engines') or [] if e]
+            if engines:
+                message += f" (engines not responding: {', '.join(engines)})"
             log_job_step(job_id, "search", message, status="skipped")
             logger.info(f"ℹ️ {message}")
             _finalize_success(message)
