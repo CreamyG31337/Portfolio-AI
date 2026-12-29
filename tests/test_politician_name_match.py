@@ -159,3 +159,22 @@ def test_lookup_falls_back_to_normalized_name_and_skips_ambiguous() -> None:
     # Ambiguous name -> returns None and never inserts
     assert lookup_politician_metadata(client, "John Smith") is None
     assert client.insert_called is False
+
+
+def test_lookup_matches_mcbath_as_named_by_the_fmp_feed() -> None:
+    client = _FakePoliticiansClient(
+        [
+            {
+                "id": 274,
+                "name": "Lucy McBath",
+                "bioguide_id": "M001208",
+                "party": "Democratic",
+                "state": "GA",
+                "chamber": "House",
+            }
+        ]
+    )
+
+    meta = lookup_politician_metadata(client, "Lucia Kay Ms McBath")
+    assert meta is not None
+    assert meta["politician_id"] == 274

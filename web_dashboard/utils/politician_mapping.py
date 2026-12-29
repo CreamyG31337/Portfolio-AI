@@ -43,6 +43,9 @@ POLITICIAN_ALIASES = {
     "Gerald Connolly": ("Gerry Connolly", "C001078"),
     "Robert Latta": ("Bob Latta", "L000566"),
     "Jacob Auchincloss": ("Jake Auchincloss", "A000370"),
+    "Lucia McBath": ("Lucy McBath", "M001208"),
+    "Lucia Kay McBath": ("Lucy McBath", "M001208"),
+    "Lucia Kay Ms McBath": ("Lucy McBath", "M001208"),  # as sent by the FMP feed
 
     # Kean: prefer clerk/bioguide form (has committee assignments); collapse TMP duplicate name
     "Thomas Kean Jr": ("Thomas H. Kean, Jr.", "K000398"),
