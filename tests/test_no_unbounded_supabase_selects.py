@@ -15,6 +15,7 @@ If this test fails on a new query:
 One-off CLI/diagnostic directories (``scripts/``, ``web_dashboard/scripts/``,
 ``web_dashboard/debug/``, ``web_dashboard/test_files/``,
 ``web_dashboard/examples/``) are excluded here; see the audit report for them.
+Scripts that production runs are listed in ``PRODUCTION_SCRIPTS`` and are checked.
 """
 
 from __future__ import annotations
@@ -45,6 +46,13 @@ EXCLUDED_PREFIXES = (
     "web_dashboard/examples/",
     "scripts/",
 )
+
+# Files under EXCLUDED_PREFIXES that the scheduler or the web app runs in production.
+PRODUCTION_SCRIPTS = {
+    "web_dashboard/scripts/analyze_congress_trades_batch.py",
+    "web_dashboard/scripts/backfill_congress_sessions.py",
+    "web_dashboard/scripts/seed_congress_trades.py",
+}
 
 EXCLUDED_FILES = {
     "migrate_to_relational.py",
@@ -82,6 +90,7 @@ ALLOWLIST: dict[str, str] = {
     "web_dashboard/app.py:logs_debug": 'Small user-metadata table `user_profiles` (filters: eq(user_id))',
     "web_dashboard/backfill_preconverted_values.py:backfill_preconverted_values": 'One-off setup/migration script (portfolio_positions); count-only query',
     "web_dashboard/check_contributors.py:check_chimera_contributors": 'One-off dev/setup/migration script (contributor_ownership/fund_contributions, filters: eq(fund))',
+    "web_dashboard/clear_old_analysis.py:main": 'One-off script (congress_trades); uses only the exact count',
     "web_dashboard/confluence_service.py:_production_fund_names": 'Small config table `funds` (~dozens of rows; filters: eq(is_production))',
     "web_dashboard/etf_group_analysis.py:ETFGroupAnalysisService.get_etf_metadata": 'PK lookup on `securities` by single ticker (<=1 row)',
     "web_dashboard/flask_data_utils.py:get_fund_thesis_data_flask": 'Small table `fund_thesis_with_pillars` (at most 1 thesis per fund; filters: eq(fund))',
@@ -187,6 +196,10 @@ ALLOWLIST: dict[str, str] = {
     "web_dashboard/utils/politician_mapping.py:update_trade_politician_names": 'Count-only query on congress_trades (filters: eq(politician))',
     "web_dashboard/utils/rebuild_from_date.py:_check_job_cancelled": 'PK lookup on `job_executions` by single id (<=1 row)',
     "web_dashboard/utils/rebuild_from_date.py:rebuild_fund_from_date": 'Count-only query on performance_metrics/portfolio_positions (filters: eq(fund), gte(date))',
+    "web_dashboard/scripts/analyze_congress_trades_batch.py:_fetch_politician_committees": 'Committee seats of one politician (filters: eq(politician_id))',
+    "web_dashboard/scripts/analyze_congress_trades_batch.py:analyze_session": 'Chunked `.in_(id)` lookup on `congress_trades_enriched` (50 per chunk)',
+    "web_dashboard/scripts/analyze_congress_trades_batch.py:get_trade_context": 'PK lookup on `securities` by single ticker (<=1 row)',
+    "web_dashboard/scripts/analyze_congress_trades_batch.py:prefetch_securities_batch": 'Chunked `.in_(ticker)` lookup on `securities` PK (50 per chunk)',
     "web_dashboard/utils/session_manager.py:get_session_trades": 'Bounded `.in_(id)` lookup on `congress_trades_enriched` (filters: in_(id))',
     "web_dashboard/watchlist_access.py:_batch_queue_status": 'Active pending/leased queue items (deduped or priority>=1000; filters: eq(analysis_type), eq(status), in_(analysis_type), in_(status), in_(target_key))',
     "web_dashboard/watchlist_access.py:get_active_watchlist_rows": 'Active watchlist rows per fund/ticker (<<1,000; filters: eq(fund), eq(is_active))',
@@ -208,10 +221,19 @@ def _iter_runtime_files() -> list[Path]:
             if any(part in SKIP_DIRS for part in p.parts):
                 continue
             rel = p.relative_to(REPO_ROOT).as_posix()
-            if rel.startswith(EXCLUDED_PREFIXES) or rel in EXCLUDED_FILES:
+            if rel in EXCLUDED_FILES:
+                continue
+            if rel.startswith(EXCLUDED_PREFIXES) and rel not in PRODUCTION_SCRIPTS:
                 continue
             files.append(p)
     return files
+
+
+def _skip_not(node: ast.expr) -> ast.expr:
+    """Step over ``.not_``: a property inside a query chain, not a call."""
+    if isinstance(node, ast.Attribute) and node.attr == "not_":
+        return node.value
+    return node
 
 
 def _extract_chain(call_node: ast.Call) -> list[tuple[str, ast.Call]]:
@@ -219,7 +241,7 @@ def _extract_chain(call_node: ast.Call) -> list[tuple[str, ast.Call]]:
     cur: ast.expr = call_node
     while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
         chain.append((cur.func.attr, cur))
-        cur = cur.func.value
+        cur = _skip_not(cur.func.value)
     chain.reverse()
     return chain
 
@@ -233,7 +255,7 @@ def _const_str(node: ast.expr | None) -> str | None:
 def _base_var(node: ast.expr) -> str | None:
     cur = node
     while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
-        cur = cur.func.value
+        cur = _skip_not(cur.func.value)
     return cur.id if isinstance(cur, ast.Name) else None
 
 
@@ -441,3 +463,12 @@ def test_fetch_all_rows_specifies_order_for_large_tables() -> None:
         "Pass order='id' (or order=<col>, order_secondary='id') for stable pagination:\n"
         + "\n".join(violations)
     )
+
+
+def test_chain_walk_sees_queries_that_use_not() -> None:
+    call = ast.parse('c.table("t").select("id").not_.is_("x", "null").execute()', mode="eval").body
+    assert isinstance(call, ast.Call)
+    info = _chain_info(_extract_chain(call))
+    assert info["table"] == "t"
+    assert info["has_select"]
+    assert not info["has_bound"]

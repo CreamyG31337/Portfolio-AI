@@ -55,6 +55,7 @@ else:
 from supabase_client import SupabaseClient
 from ollama_client import OllamaClient, collect_with_summary_model_chain
 from postgres_client import PostgresClient
+from supabase_pagination import fetch_all_rows
 from data.committee_jurisdictions import get_committee_context
 
 # Setup logging
@@ -438,13 +439,16 @@ def fix_failed_scores(client: SupabaseClient):
         # Note: We can't easily do LIKE query for multiple conditions in one go via simple client methods sometimes
         # So we fetch 0 scores and check notes in Python for safety
         
-        response = client.supabase.table("congress_trades")\
-            .select("id, notes")\
-            .eq("conflict_score", 0.0)\
-            .execute()
+        zero_scored = fetch_all_rows(
+            client,
+            "congress_trades",
+            "id, notes",
+            filters=[("conflict_score", "eq", 0.0)],
+            order="id",
+        )
             
         to_fix = []
-        for row in response.data:
+        for row in zero_scored:
             notes = str(row.get('notes', '')).lower()
             if 'error' in notes or 'fail' in notes or 'optimization failed' in notes:
                 to_fix.append(row['id'])
@@ -913,14 +917,19 @@ def analyze_session(
             start_str = start_date.isoformat() if hasattr(start_date, 'isoformat') else str(start_date)[:10]
             end_str = end_date.isoformat() if hasattr(end_date, 'isoformat') else str(end_date)[:10]
             try:
-                response = supabase.supabase.table("congress_trades_enriched")\
-                    .select("id")\
-                    .eq("politician", politician_name)\
-                    .gte("transaction_date", start_str)\
-                    .lte("transaction_date", end_str)\
-                    .order("transaction_date", desc=False)\
-                    .execute()
-                if not response.data:
+                session_rows = fetch_all_rows(
+                    supabase,
+                    "congress_trades_enriched",
+                    "id",
+                    filters=[
+                        ("politician", "eq", politician_name),
+                        ("transaction_date", "gte", start_str),
+                        ("transaction_date", "lte", end_str),
+                    ],
+                    order="transaction_date",
+                    order_secondary="id",
+                )
+                if not session_rows:
                     logger.warning(
                         f"No trades found for session {session_id} "
                         f"(politician={politician_name}, {start_str} to {end_str}); "
@@ -939,7 +948,7 @@ def analyze_session(
                         (session_id,),
                     )
                     return False
-                trade_ids = [row['id'] for row in response.data]
+                trade_ids = [row['id'] for row in session_rows]
                 logger.info(f"   [LINK] Session {session_id}: resolved {len(trade_ids)} trades from Supabase (date range)")
             except Exception as e:
                 logger.error(f"Failed to resolve trades for session {session_id} from Supabase: {e}")

@@ -25,6 +25,7 @@ from flask_cache_utils import cache_resource, cache_data
 from user_preferences import get_user_preference
 from cache_version import get_cache_version
 from auth import is_admin
+from supabase_pagination import fetch_all_rows
 from web_dashboard.watchlist_access import get_active_watchlist_rows
 
 # Try to import zoneinfo for timezone conversion (Python 3.9+)
@@ -147,15 +148,18 @@ def get_cached_dynamic_watchlist(
         if _supabase_client:
             try:
                 thirty_days_ago = (datetime.now(timezone.utc) - timedelta(days=30)).date()
-                result = _supabase_client.supabase.table("congress_trades_enriched")\
-                    .select("ticker")\
-                    .gte("transaction_date", thirty_days_ago.isoformat())\
-                    .not_.is_("ticker", "null")\
-                    .execute()
+                congress_rows = fetch_all_rows(
+                    _supabase_client,
+                    "congress_trades_enriched",
+                    "ticker",
+                    filters=[("transaction_date", "gte", thirty_days_ago.isoformat())],
+                    order="id",
+                    apply_query=lambda q: q.not_.is_("ticker", "null"),
+                )
                 
-                if result.data:
+                if congress_rows:
                     congress_tickers = set()
-                    for item in result.data:
+                    for item in congress_rows:
                         ticker = item.get('ticker', '').upper().strip()
                         if ticker:
                             congress_tickers.add(ticker)
