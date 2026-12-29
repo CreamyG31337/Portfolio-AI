@@ -90,7 +90,8 @@ def _collect_tickers(supabase_client) -> list[str]:
             if row.get("ticker"):
                 tickers.add(str(row["ticker"]).upper())
     except Exception as exc:
-        logger.warning("sec_filings ticker load failed: %s", exc)
+        # A partial or empty list would be recorded as a successful run.
+        raise RuntimeError(f"ticker load failed: {exc}") from exc
     return sorted(tickers)
 
 
