@@ -103,6 +103,19 @@ def test_build_signals_overview_digest_shape(monkeypatch) -> None:
         def in_(self, _k, _v):
             return self
 
+        def gte(self, _k, _v):
+            return self
+
+        def eq(self, _k, v):
+            self._data = [r for r in self._data if r["ticker"] == v]
+            return self
+
+        def range(self, _start, _end):
+            return self
+
+        def limit(self, _n):
+            return self
+
         def order(self, _k, desc=False):
             return self
 

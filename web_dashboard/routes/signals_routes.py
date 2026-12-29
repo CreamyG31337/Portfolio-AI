@@ -114,24 +114,9 @@ def get_cached_watchlist_signals(
         latest_by_ticker: Dict[str, Dict[str, Any]] = {}
         if tickers:
             try:
-                from supabase_pagination import fetch_all_rows
+                from latest_signals import fetch_latest_signals
 
-                for i in range(0, len(tickers), 100):
-                    batch = tickers[i:i + 100]
-                    rows = fetch_all_rows(
-                        _supabase_client,
-                        "signal_analysis",
-                        "*",
-                        order="analysis_date",
-                        order_desc=True,
-                        order_secondary="id",
-                        order_secondary_desc=True,
-                        apply_query=lambda q, b=batch: q.in_("ticker", b),
-                    )
-                    for row in rows:
-                        row_ticker = row.get("ticker")
-                        if row_ticker and row_ticker not in latest_by_ticker:
-                            latest_by_ticker[row_ticker] = row
+                latest_by_ticker = fetch_latest_signals(_supabase_client, tickers)
             except Exception as e:
                 logger.warning(f"Error fetching signal_analysis batch: {e}")
         

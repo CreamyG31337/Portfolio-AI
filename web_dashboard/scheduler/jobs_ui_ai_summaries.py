@@ -115,13 +115,18 @@ def ui_ai_summaries_job() -> None:
                 pass
             return
 
-        try:
-            refresh_signals_overview(ollama, postgres, supabase, force_llm=False)
-            refresh_research_feed(ollama, postgres, force_llm=False)
-            refresh_dashboard_commodities(ollama, postgres, force_llm=False)
-        except Exception as exc:
-            errors += 1
-            logger.error("ui_ai global tier1 refresh failed: %s", exc, exc_info=True)
+        # One failing summary must not stop the others.
+        global_refreshes = (
+            ("signals", lambda: refresh_signals_overview(ollama, postgres, supabase)),
+            ("research", lambda: refresh_research_feed(ollama, postgres)),
+            ("commodities", lambda: refresh_dashboard_commodities(ollama, postgres)),
+        )
+        for name, refresh in global_refreshes:
+            try:
+                refresh()
+            except Exception as exc:
+                errors += 1
+                logger.error("ui_ai global %s refresh failed: %s", name, exc, exc_info=True)
 
         for fund in funds:
             try:
