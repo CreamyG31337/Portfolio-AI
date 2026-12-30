@@ -41,6 +41,8 @@ def weekly_stance_retro_job() -> None:
             f"email_sent={send_result.get('sent', 0)} "
             f"email_skipped={send_result.get('skipped', False)}"
         )
+        if send_result.get("errors"):
+            raise RuntimeError(f"digest email failed: {'; '.join(send_result['errors'])} ({msg})")
         duration_ms = int((time.time() - start) * 1000)
         log_job_execution(JOB_ID, True, msg, duration_ms)
         mark_job_completed(JOB_ID, target_date, None, [], duration_ms=duration_ms, message=msg)
