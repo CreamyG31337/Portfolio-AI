@@ -10,6 +10,7 @@ import pandas as pd
 import yfinance as yf
 
 from exchange_rates_utils import get_supabase_client as get_fx_supabase_client
+from latest_signals import fetch_latest_signals
 from supabase_client import SupabaseClient
 from web_dashboard.watchlist_access import get_active_watchlist_rows
 
@@ -17,32 +18,20 @@ from web_dashboard.watchlist_access import get_active_watchlist_rows
 def build_signals_overview_digest(supabase_client: Any, top_n: int = 12) -> dict[str, Any]:
     """Build compact watchlist-signal aggregates and top rows."""
     watchlist_rows = get_active_watchlist_rows(supabase_client) or []
-    tickers = []
-    for row in watchlist_rows:
-        ticker = str(row.get("ticker") or "").strip().upper()
-        if ticker:
-            tickers.append(ticker)
+    # The watchlist holds one row per fund, so the same ticker can appear several times.
+    tickers = list(
+        dict.fromkeys(
+            symbol
+            for row in watchlist_rows
+            if (symbol := str(row.get("ticker") or "").strip().upper())
+        )
+    )
 
-    latest_by_ticker: dict[str, dict[str, Any]] = {}
-    if tickers:
-        from supabase_pagination import fetch_all_rows
-
-        for i in range(0, len(tickers), 100):
-            batch = tickers[i : i + 100]
-            rows = fetch_all_rows(
-                supabase_client,
-                "signal_analysis",
-                "*",
-                order="analysis_date",
-                order_desc=True,
-                order_secondary="id",
-                order_secondary_desc=True,
-                apply_query=lambda q, b=batch: q.in_("ticker", b),
-            )
-            for row in rows:
-                t = str(row.get("ticker") or "").strip().upper()
-                if t and t not in latest_by_ticker:
-                    latest_by_ticker[t] = row
+    latest_by_ticker = fetch_latest_signals(
+        supabase_client,
+        tickers,
+        "ticker, analysis_date, overall_signal, confidence_score, fear_risk_signal",
+    )
 
     signals: list[dict[str, Any]] = []
     for ticker in tickers:
