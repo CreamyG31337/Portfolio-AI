@@ -137,7 +137,7 @@ Learn plumbing ahead of Learn→Synthesize / Learn→Collect wiring).
 | Dead / half-wired end | Reality |
 |----------------------|---------|
 | **Executive trades** | Open Cabinet → `congress_trades` (`chamber='Executive'`) with Congress UI filter. **H6 shipped 2026-07-21:** executive sessions use a policy/contract rubric instead of the degenerate committee prompt. Spot-check scores after deploy; kill collector only if v1 stays useless. |
-| **Weekly retro** | Computes flips + hit rates Sundays; Mailgun code shipped 2026-06-20; **`RETRO_DIGEST_RECIPIENTS` never set in prod** — self-review logs into the abyss. Five-minute env fix. |
+| **Weekly retro** | Computes flips + hit rates Sundays; Mailgun code shipped 2026-06-20; recipient resolves from the dashboard account (H3). Sends failed until 2026-12-30 because `mailgun_send_domain` in `system_settings` named a domain Mailgun did not have; fixed and delivery confirmed. |
 | **Congress Learn exemption** | Herd → `stance_history` shipped as **Phase H5** (2026-07-20). **5.1b / 5.1c** still open. |
 | **Ideas inbox labels** | H7 (2026-07-27): zero *human* Accept/Dismiss. Ideas quality **P1–P6 closed** (why-care UI, cleanup script, low-value filters, `idea_score`; P5 by product judgment 2026-07-29). ~~Habit bar remains: genuine Accept/Dismiss.~~ **2026-11-12:** human Accept/Dismiss is no longer a success bar. Ideas get measured by auto-admit + stance outcomes ([§2.8 Z1](#28-zero-review-operation--backlog-do-first)). Exclude `auto_cleanup` from label sets. |
 
