@@ -4,7 +4,6 @@ Everything external (Supabase, Postgres, FlareSolverr, StockTwits, Reddit, Ollam
 is mocked; nothing here touches a network or a database.
 """
 
-import os
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,17 +13,7 @@ import pytest
 # Importing the job module puts web_dashboard/ on sys.path for the bare imports below.
 import web_dashboard.scheduler.jobs_social  # noqa: F401
 
-# ollama_client resolves its default model at import time; without OLLAMA_MODEL set
-# it reads system_settings from the real Supabase. Pin it for the import only.
-_saved_ollama_model = os.environ.get("OLLAMA_MODEL")
-os.environ["OLLAMA_MODEL"] = "test-model"
-try:
-    import social_service  # noqa: F401
-finally:
-    if _saved_ollama_model is None:
-        os.environ.pop("OLLAMA_MODEL", None)
-    else:
-        os.environ["OLLAMA_MODEL"] = _saved_ollama_model
+import social_service  # noqa: F401
 
 
 @pytest.fixture

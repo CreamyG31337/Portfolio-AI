@@ -87,7 +87,6 @@ def test_plan_normalizations_detects_and_skips_collisions() -> None:
 
 
 def test_committee_lookup_uses_politician_id_and_exact_name_fallback(monkeypatch) -> None:
-    monkeypatch.setenv("OLLAMA_MODEL", "test-model")
     from web_dashboard.scripts import analyze_congress_trades_batch as mod
 
     mod._politician_cache.clear()
