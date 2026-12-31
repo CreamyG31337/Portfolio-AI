@@ -2643,7 +2643,7 @@ def api_performance_chart():
     return chart_data
 
 @app.route('/api/contributors')
-@require_auth
+@require_admin
 def api_contributors():
     """API endpoint for fund contributors/holders"""
     fund = request.args.get('fund')

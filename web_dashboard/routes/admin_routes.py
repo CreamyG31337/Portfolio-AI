@@ -1085,8 +1085,8 @@ def api_admin_update_contributor_email():
         if not re.match(email_pattern, new_email):
             return jsonify({"error": "Invalid email format"}), 400
         
-        from app import get_supabase_client
-        client = get_supabase_client()
+        # Use service_role to bypass RLS for admin operations
+        client = SupabaseClient(use_service_role=True)
         if not client:
             return jsonify({"error": "Failed to connect to database"}), 500
         
@@ -1191,8 +1191,8 @@ def api_admin_contributors():
 def api_admin_unregistered_contributors():
     """Get unregistered contributors"""
     try:
-        from app import get_supabase_client
-        client = get_supabase_client()
+        # Use service_role to bypass RLS for admin operations
+        client = SupabaseClient(use_service_role=True)
         if not client:
             return jsonify({"error": "Failed to connect to database", "contributors": []}), 500
         
@@ -1270,6 +1270,10 @@ def api_admin_contributor_access():
 def api_admin_grant_contributor_access():
     """Grant contributor access to a user"""
     try:
+        from flask_auth_utils import can_modify_data_flask
+        if not can_modify_data_flask():
+            return jsonify({"error": "Read-only admin cannot grant contributor access"}), 403
+
         data = request.get_json()
         contributor_email = data.get('contributor_email')
         user_email = data.get('user_email')
@@ -1314,6 +1318,10 @@ def api_admin_grant_contributor_access():
 def api_admin_revoke_contributor_access():
     """Revoke contributor access from a user"""
     try:
+        from flask_auth_utils import can_modify_data_flask
+        if not can_modify_data_flask():
+            return jsonify({"error": "Read-only admin cannot revoke contributor access"}), 403
+
         data = request.get_json()
         contributor_email = data.get('contributor_email')
         user_email = data.get('user_email')
