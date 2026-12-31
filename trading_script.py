@@ -1809,10 +1809,8 @@ def run_portfolio_workflow(args: argparse.Namespace, settings: Settings, reposit
         try:
             # Check if using Supabase repository
             if hasattr(repository, 'supabase') and repository.supabase:
-                # Read from Supabase
-                from web_dashboard.supabase_client import SupabaseClient
-                client = SupabaseClient()
-                result = client.supabase.table('fund_contributions').select('*').eq('fund', repository.fund).execute()
+                # Read with the repository's own client (service key when configured)
+                result = repository.supabase.table('fund_contributions').select('*').eq('fund', repository.fund).execute()
 
                 if result.data:
                     # Convert Supabase format to CSV format for compatibility

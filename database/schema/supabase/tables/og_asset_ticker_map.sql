@@ -14,3 +14,8 @@ CREATE TABLE og_asset_ticker_map (
 
 -- Indexes
 CREATE INDEX idx_og_asset_ticker_map_ticker ON og_asset_ticker_map (ticker);
+
+-- Row Level Security: service role only
+ALTER TABLE og_asset_ticker_map ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Allow service role full access" ON og_asset_ticker_map
+    FOR ALL TO service_role USING (true) WITH CHECK (true);

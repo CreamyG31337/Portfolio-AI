@@ -49,7 +49,7 @@ def advise_pack_ledger_job() -> None:
 
         mark_job_started(JOB_ID, target_date)
         postgres = PostgresClient()
-        supabase = SupabaseClient()
+        supabase = SupabaseClient(use_service_role=True)
         stats = record_advise_pack_stances(postgres, supabase)
         if stats["errors"] > 0 and stats["funds"] == 0:
             raise RuntimeError(

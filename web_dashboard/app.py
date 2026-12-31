@@ -2290,19 +2290,35 @@ def admin_funds_page():
                          can_modify_data=can_modify_data_flask(),
                          **nav_context)
 
+def _service_role_rest_headers() -> Optional[Dict[str, str]]:
+    """PostgREST headers using the service key, or None when it is not configured.
+
+    Bypasses RLS: only use behind @require_admin.
+    """
+    service_key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    if not service_key:
+        logger.error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY")
+        return None
+    return {
+        "apikey": service_key,
+        "Authorization": f"Bearer {service_key}",
+        "Content-Type": "application/json",
+    }
+
+
 @app.route('/api/admin/users')
 @require_admin
 def api_admin_users():
     """Get all users with their fund assignments"""
     try:
+        headers = _service_role_rest_headers()
+        if headers is None:
+            return jsonify({"error": "Server configuration error"}), 500
+
         # Get users from user_profiles
         response = requests.post(
             f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/list_users_with_funds",
-            headers={
-                "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                "Content-Type": "application/json"
-            },
+            headers=headers,
             timeout=30
         )
 
@@ -2356,6 +2372,10 @@ def api_admin_funds():
 def api_admin_assign_fund():
     """Assign a fund to a user"""
     try:
+        from flask_auth_utils import can_modify_data_flask
+        if not can_modify_data_flask():
+            return jsonify({"error": "Read-only admin cannot modify fund assignments"}), 403
+
         data = request.get_json()
         user_email = data.get('user_email')
         fund_name = data.get('fund_name')
@@ -2363,14 +2383,14 @@ def api_admin_assign_fund():
         if not user_email or not fund_name:
             return jsonify({"error": "User email and fund name required"}), 400
 
+        headers = _service_role_rest_headers()
+        if headers is None:
+            return jsonify({"error": "Server configuration error"}), 500
+
         # Use the database function to assign fund
         response = requests.post(
             f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/assign_fund_to_user",
-            headers={
-                "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                "Content-Type": "application/json"
-            },
+            headers=headers,
             json={
                 "user_email": user_email,
                 "fund_name": fund_name
@@ -2404,6 +2424,10 @@ def api_admin_assign_fund():
 def api_admin_remove_fund():
     """Remove a fund from a user"""
     try:
+        from flask_auth_utils import can_modify_data_flask
+        if not can_modify_data_flask():
+            return jsonify({"error": "Read-only admin cannot modify fund assignments"}), 403
+
         data = request.get_json()
         user_email = data.get('user_email')
         fund_name = data.get('fund_name')
@@ -2411,14 +2435,14 @@ def api_admin_remove_fund():
         if not user_email or not fund_name:
             return jsonify({"error": "User email and fund name required"}), 400
 
+        headers = _service_role_rest_headers()
+        if headers is None:
+            return jsonify({"error": "Server configuration error"}), 500
+
         # Get user ID first
         user_response = requests.get(
             f"{os.getenv('SUPABASE_URL')}/rest/v1/user_profiles",
-            headers={
-                "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                "Content-Type": "application/json"
-            },
+            headers=headers,
             params={"email": f"eq.{user_email}", "select": "user_id"},
             timeout=30
         )
@@ -2431,11 +2455,7 @@ def api_admin_remove_fund():
         # Remove fund assignment
         remove_response = requests.delete(
             f"{os.getenv('SUPABASE_URL')}/rest/v1/user_funds",
-            headers={
-                "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                "Content-Type": "application/json"
-            },
+            headers=headers,
             params={"user_id": f"eq.{user_id}", "fund_name": f"eq.{fund_name}"},
             timeout=30
         )
@@ -2632,8 +2652,8 @@ def api_contributors():
         return jsonify({"error": "Fund parameter required"}), 400
 
     try:
-        # Get contributor data from Supabase
-        client = SupabaseClient()
+        # Get contributor data from Supabase (service role: the view is not public)
+        client = SupabaseClient(use_service_role=True)
 
         # Get contributor ownership data
         result = client.supabase.table('contributor_ownership').select('*').eq('fund', fund).execute()
