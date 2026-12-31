@@ -72,3 +72,17 @@ def client(app):
 def runner(app):
     """A test runner for the app's CLI commands."""
     return app.test_cli_runner()
+
+
+@pytest.fixture(autouse=True)
+def _allow_any_fund(request):
+    """Route tests use made-up funds; skip the per-user fund check unless a test is about it.
+
+    Mark a test or module with ``real_fund_access`` to keep the check on.
+    """
+    if "client" not in request.fixturenames or request.node.get_closest_marker("real_fund_access"):
+        yield
+        return
+    request.getfixturevalue("app")
+    with patch("auth._denied_funds", return_value=[]):
+        yield

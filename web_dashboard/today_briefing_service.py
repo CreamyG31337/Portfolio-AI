@@ -15,8 +15,12 @@ from stance_history import EVENT_STANCE_SOURCES
 logger = logging.getLogger(__name__)
 
 
-def fetch_stance_flips(postgres: PostgresClient, *, days: int = 2, limit: int = 20) -> list[dict[str, Any]]:
+def fetch_stance_flips(
+    postgres: PostgresClient, *, days: int = 2, limit: int = 20, fund_keys: list[str] | None = None
+) -> list[dict[str, Any]]:
     """Latest stance change per (ticker, source, fund_key) within the window.
+
+    ``fund_keys`` limits the rows to those funds ("" = not fund specific); None = all.
 
     Single owner of the flip-detection SQL — the dashboard stance-flips API and
     the weekly retro job call this too; don't fork the query.
@@ -41,10 +45,11 @@ def fetch_stance_flips(postgres: PostgresClient, *, days: int = 2, limit: int = 
           ON prev.ticker = cur.ticker AND prev.source = cur.source
          AND prev.fund_key = cur.fund_key AND prev.rn = 2
         WHERE cur.rn = 1 AND cur.stance IS DISTINCT FROM prev.stance
+          AND (%s::text[] IS NULL OR COALESCE(cur.fund_key, '') = ANY(%s::text[]))
         ORDER BY cur.as_of DESC
         LIMIT %s
         """,
-        (days, list(EVENT_STANCE_SOURCES), limit),
+        (days, list(EVENT_STANCE_SOURCES), fund_keys, fund_keys, limit),
     )
     return [dict(r) for r in rows]
 
@@ -336,8 +341,12 @@ def build_today_briefing(
     *,
     fund: str | None = None,
     fund_limit: int = 8,
+    fund_keys: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build the Today briefing payload from existing data sources."""
+    """Build the Today briefing payload from existing data sources.
+
+    ``fund_keys`` limits stance changes to those funds; None = all.
+    """
     pg = PostgresClient()
     brief_row = fetch_latest_brief(pg)
     regime: dict[str, Any] = {}
@@ -492,7 +501,7 @@ def build_today_briefing(
         "market_brief_headline": (brief_row or {}).get("headline"),
         "advise_pack": advise_pack,
         "advise_source": advise_source,
-        "stance_flips": fetch_stance_flips(pg, days=2, limit=20),
+        "stance_flips": fetch_stance_flips(pg, days=2, limit=20, fund_keys=fund_keys),
         "action_queue": actions,
         "alpha_articles": fetch_alpha_ideas(pg, limit=15),
         "insider_cluster_buys": insider_clusters,

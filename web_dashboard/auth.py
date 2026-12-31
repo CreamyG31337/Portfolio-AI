@@ -84,6 +84,13 @@ class AuthManager:
         if not self.supabase_jwt_secret:
             logger.info("AuthManager: SUPABASE_JWT_SECRET not set. Token verification will fall back to API check (slower).")
 
+        # Lookups by user id run server-side, after the session has been verified.
+        self.supabase_server_key = (
+            os.getenv("SUPABASE_SECRET_KEY")
+            or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+            or self.supabase_anon_key
+        )
+
         # Debug logging
         if not self.supabase_anon_key:
             logger.warning("AuthManager: No Supabase anon key found in environment (checked SUPABASE_PUBLISHABLE_KEY and SUPABASE_ANON_KEY)")
@@ -95,8 +102,8 @@ class AuthManager:
             response = requests.post(
                 f"{self.supabase_url}/rest/v1/rpc/get_user_funds",
                 headers={
-                    "apikey": self.supabase_anon_key,
-                    "Authorization": f"Bearer {self.supabase_anon_key}",
+                    "apikey": self.supabase_server_key,
+                    "Authorization": f"Bearer {self.supabase_server_key}",
                     "Content-Type": "application/json"
                 },
                 json={"user_uuid": user_id}
@@ -118,8 +125,8 @@ class AuthManager:
             response = requests.post(
                 f"{self.supabase_url}/rest/v1/rpc/user_has_fund_access",
                 headers={
-                    "apikey": self.supabase_anon_key,
-                    "Authorization": f"Bearer {self.supabase_anon_key}",
+                    "apikey": self.supabase_server_key,
+                    "Authorization": f"Bearer {self.supabase_server_key}",
                     "Content-Type": "application/json"
                 },
                 json={"user_uuid": user_id, "fund_name": fund_name}
@@ -204,8 +211,8 @@ class AuthManager:
             response = requests.post(
                 f"{self.supabase_url}/rest/v1/rpc/is_admin",
                 headers={
-                    "apikey": self.supabase_anon_key,
-                    "Authorization": f"Bearer {self.supabase_anon_key}",
+                    "apikey": self.supabase_server_key,
+                    "Authorization": f"Bearer {self.supabase_server_key}",
                     "Content-Type": "application/json"
                 },
                 json={"user_uuid": user_id}
@@ -231,8 +238,45 @@ class AuthManager:
 # Global auth manager instance
 auth_manager = AuthManager()
 
+_NO_SPECIFIC_FUND = {"", "all", "all funds", "none", "null", "undefined"}
+_FUND_PARAMS = ("fund", "funds", "fund_name")
+
+
+def _requested_funds() -> list[str]:
+    """Fund names named by the current request (URL path, query string, form or JSON body)."""
+    sources: list = [request.args, request.view_args or {}, request.form]
+    if request.is_json:
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            sources.append(body)
+
+    names: list[str] = []
+    for source in sources:
+        for param in _FUND_PARAMS:
+            values = source.getlist(param) if hasattr(source, "getlist") else [source.get(param)]
+            for value in values:
+                for item in value if isinstance(value, (list, tuple)) else [value]:
+                    if isinstance(item, str):
+                        names.extend(part.strip() for part in item.split(","))
+    return [n for n in dict.fromkeys(names) if n.lower() not in _NO_SPECIFIC_FUND]
+
+
+def _denied_funds() -> list[str]:
+    """Requested funds the signed-in user may not see. Admins may see every fund."""
+    requested = _requested_funds()
+    if not requested:
+        return []
+    from flask_data_utils import get_available_funds_flask
+
+    allowed = set(get_available_funds_flask() or [])
+    denied = [name for name in requested if name not in allowed]
+    if denied and is_admin():
+        return []
+    return denied
+
+
 def require_auth(f):
-    """Decorator to require authentication for routes"""
+    """Decorator to require authentication, and access to any fund the request names"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
         from flask_auth_utils import refresh_token_if_needed_flask, get_refresh_token
@@ -426,6 +470,13 @@ def require_auth(f):
                 f"{_auth_trace_prefix()}require_auth: session ok but no Supabase JWT for RLS "
                 f"path={request.path} cookies={list(request.cookies.keys())}"
             )
+
+        denied = _denied_funds()
+        if denied:
+            logger.warning("Fund access denied: user_id=%s funds=%s path=%s", request.user_id, denied, request.path)
+            if request.path.startswith('/api/'):
+                return jsonify({"error": f"No access to fund(s): {', '.join(denied)}"}), 403
+            return redirect('/dashboard')
 
         # Execute the route function.
         # Refreshed tokens are persisted as cookies by the app-level

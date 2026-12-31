@@ -759,8 +759,8 @@ def can_modify_data_flask() -> bool:
             logger.warning(f"can_modify_data_flask(): No user token available for user_id: {user_id}")
             return False
         
-        # Create Supabase client with user's token
-        client = SupabaseClient()
+        # Looked up by user id, server-side
+        client = SupabaseClient(use_service_role=True)
         if not client or not client.supabase:
             logger.warning(f"can_modify_data_flask(): Failed to get Supabase client for user_id: {user_id}")
             return False

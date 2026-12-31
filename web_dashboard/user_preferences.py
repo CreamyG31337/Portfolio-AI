@@ -118,6 +118,25 @@ def _is_authenticated():
     return False
 
 
+def _preference_fallback_key(user_id) -> Optional[str]:
+    """Service key for a by-id preference call, only for the user @require_auth verified.
+
+    While an admin impersonates someone, reads use the target's id, so the id may
+    differ from request.user_id; impersonation itself is validated by require_auth.
+    """
+    try:
+        from flask import has_request_context, request
+        from flask_auth_utils import get_effective_user_id_flask
+
+        if not has_request_context() or not getattr(request, "user_id", None):
+            return None
+        if str(user_id) not in (str(request.user_id), str(get_effective_user_id_flask())):
+            return None
+    except (ImportError, RuntimeError):
+        return None
+    return os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+
+
 def _preferences_supabase_client():
     """Supabase client for preference RPCs inside a Flask request."""
     try:
@@ -210,14 +229,15 @@ def get_user_preference(key: str, default: Any = None) -> Any:
                     import requests
                     import os
                     supabase_url = os.getenv("SUPABASE_URL")
-                    supabase_anon_key = os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
+                    supabase_key = _preference_fallback_key(user_id_fallback)
                     
-                    if supabase_url and supabase_anon_key:
+                    if supabase_url and supabase_key:
                         logger.debug(f"Trying HTTP fallback for get_user_preference with key='{key}', user_id='{user_id_fallback}'")
                         
-                        # Don't send Authorization header - expired tokens cause 401 errors
+                        # Not the user's token: an expired one causes a 401
                         headers = {
-                            "apikey": supabase_anon_key,
+                            "apikey": supabase_key,
+                            "Authorization": f"Bearer {supabase_key}",
                             "Content-Type": "application/json"
                         }
                         
@@ -464,14 +484,15 @@ def set_user_preference(key: str, value: Any) -> bool:
                 import requests
                 import os
                 supabase_url = os.getenv("SUPABASE_URL")
-                supabase_anon_key = os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
+                supabase_key = _preference_fallback_key(user_id)
                 
-                if supabase_url and supabase_anon_key:
+                if supabase_url and supabase_key:
                     logger.debug(f"Trying HTTP fallback for set_user_preference with key='{key}', user_id='{user_id}'")
                     
-                    # Don't send Authorization header - expired tokens cause 401 errors
+                    # Not the user's token: an expired one causes a 401
                     headers = {
-                        "apikey": supabase_anon_key,
+                        "apikey": supabase_key,
+                        "Authorization": f"Bearer {supabase_key}",
                         "Content-Type": "application/json"
                     }
                     

@@ -86,13 +86,14 @@ def test_fetch_benchmark_data_yahoo_fills_missing_start() -> None:
     yahoo_df.index.name = "Date"
 
     with patch("chart_utils.yf.download", return_value=yahoo_df) as download:
-        result = _fetch_benchmark_data("^GSPC", start, end, client=client)
+        with patch("supabase_client.SupabaseClient") as service:
+            result = _fetch_benchmark_data("^GSPC", start, end, client=client)
 
     download.assert_called_once()
     assert result is not None
     assert not result.empty
     assert result["Date"].min() < pd.Timestamp(end) - pd.Timedelta(days=500)
-    client.cache_benchmark_data.assert_called()
+    service.return_value.cache_benchmark_data.assert_called_once()
 
 
 def test_fetch_benchmark_data_uses_cache_when_window_covered() -> None:

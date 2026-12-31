@@ -42,7 +42,7 @@ def test_update_user_name_updates_profile_and_auth_metadata(client) -> None:
          patch('flask_auth_utils.get_supabase_access_token', return_value='fake.jwt.token'), \
          patch('supabase_client.SupabaseClient') as mock_supabase_client_class, \
          patch('flask_auth_utils.can_modify_data_flask', return_value=True), \
-         patch('app.get_supabase_client') as mock_get_supabase_client, \
+         patch('routes.admin_routes.SupabaseClient') as mock_get_supabase_client, \
          patch('supabase.create_client') as mock_create_client, \
          patch.dict(
              'os.environ',

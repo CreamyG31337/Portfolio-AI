@@ -2340,32 +2340,23 @@ def api_admin_users():
         logger.error(f"Error in admin users API: {e}")
         return jsonify({"error": "Failed to load users"}), 500
 
+def _all_fund_names() -> List[str]:
+    """Every fund name. Admin use only."""
+    from supabase_pagination import fetch_all_rows
+
+    rows = fetch_all_rows(SupabaseClient(use_service_role=True), "funds", select="name", order="name")
+    return [row["name"] for row in rows]
+
+
 @app.route('/api/admin/funds')
 @require_admin
 def api_admin_funds():
     """Get all available funds"""
     try:
-        # Get unique funds from portfolio_positions
-        response = requests.get(
-            f"{os.getenv('SUPABASE_URL')}/rest/v1/portfolio_positions",
-            headers={
-                "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                "Content-Type": "application/json"
-            },
-            params={"select": "fund"},
-            timeout=30
-        )
-
-        if response.status_code == 200:
-            funds = list(set(row['fund'] for row in response.json()))
-            return jsonify({"funds": sorted(funds)})
-        else:
-            # Fallback to hardcoded funds
-            return jsonify({"funds": ["Project Chimera", "RRSP Lance Webull", "TFSA", "TEST"]})
+        return jsonify({"funds": _all_fund_names()})
     except Exception as e:
         logger.error(f"Error getting funds: {e}")
-        return jsonify({"funds": ["Project Chimera", "RRSP Lance Webull", "TFSA", "TEST"]})
+        return jsonify({"error": "Failed to load funds", "funds": []}), 500
 
 @app.route('/api/admin/assign-fund', methods=['POST'])
 @require_admin
@@ -2472,45 +2463,14 @@ def api_admin_remove_fund():
 @app.route('/api/funds')
 @require_auth
 def api_funds():
-    """API endpoint for user's assigned funds"""
+    """API endpoint for the user's assigned funds (admins: every fund)"""
+    from flask_data_utils import get_available_funds_flask
+
     try:
-        # Try Supabase first
-        client = get_supabase_client()
-        if client:
-            # Get funds from Supabase
-            response = requests.get(
-                f"{os.getenv('SUPABASE_URL')}/rest/v1/portfolio_positions",
-                headers={
-                    "apikey": os.getenv("SUPABASE_ANON_KEY"),
-                    "Authorization": f"Bearer {os.getenv('SUPABASE_ANON_KEY')}",
-                    "Content-Type": "application/json"
-                },
-                timeout=30
-            )
-            if response.status_code == 200:
-                data = response.json()
-                funds = list(set([item.get('fund', '') for item in data if item.get('fund')]))
-                logger.debug(f"Returning Supabase funds: {funds}")
-                return jsonify({"funds": funds})
-
-        # Fallback to CSV configuration
-        config_file = Path("../repository_config.json")
-        if config_file.exists():
-            with open(config_file, 'r') as f:
-                config = json.load(f)
-            funds = config.get("repository", {}).get("available_funds", [])
-            logger.debug(f"Returning CSV config funds: {funds}")
-            return jsonify({"funds": funds})
-
-        # Final fallback
-        funds = ["Project Chimera", "RRSP Lance Webull", "TFSA", "TEST"]
-        logger.debug(f"Returning hardcoded fallback funds: {funds}")
-        return jsonify({"funds": funds})
-
+        return jsonify({"funds": _all_fund_names() if is_admin() else get_available_funds_flask()})
     except Exception as e:
-        logger.error(f"Error getting user funds: {e}")
-        # Return fallback funds on error
-        return jsonify({"funds": ["Project Chimera", "RRSP Lance Webull", "TFSA", "TEST"]})
+        logger.error(f"Error getting funds: {e}")
+        return jsonify({"funds": get_available_funds_flask()})
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
     """Return a JSON-serializable float; NaN/Inf/None become default."""

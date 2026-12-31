@@ -83,11 +83,11 @@ def _get_available_funds_for_user(user_id: str) -> List[str]:
     try:
         logger.info(f"[get_available_funds_flask] Looking up funds for user_id: {user_id[:8]}...")
 
-        # Use a plain SupabaseClient (anon key) and call the SECURITY DEFINER
-        # RPC get_user_funds(user_uuid) which takes user_id as a parameter.
+        # Use the service client and call get_user_funds(user_uuid), which takes
+        # user_id as a parameter.
         # This avoids all RLS/auth.uid() issues — we already verified the
         # user's identity via the JWT in require_auth.
-        client = SupabaseClient()
+        client = SupabaseClient(use_service_role=True)
         result = client.supabase.rpc(
             "get_user_funds", {"user_uuid": user_id}
         ).execute()

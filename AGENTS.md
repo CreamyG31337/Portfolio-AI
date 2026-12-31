@@ -158,6 +158,12 @@ Shared memory across agents/sessions (not a code graph — use Graphify for that
 - Workflow: `list_tables` → `execute_sql` / `apply_migration` for DB work
 - **Never use for production data access** — development/test projects only. Does NOT expose Storage admin tools.
 
+## Supabase access rules
+
+- New tables, views and functions start private (`tighten_remaining_access.sql`). Grant `authenticated` only what a page needs, and add RLS policies in the same migration.
+- `@require_auth` also refuses any fund the user is not assigned (`fund`, `funds` or `fund_name` in the URL, form or JSON). Service-key queries that cover all funds must filter by `get_available_funds_flask()` themselves.
+- `tests/test_flask_access_rules.py` fails if a route has no login check and is not listed there as public.
+
 ## Graphify (code graph MCP)
 
 - **MCP serves the repo's live graph**, `graphify-out/graph.json`, which the post-commit hook rebuilds. The server hot-reloads when the file changes. (Changed 2026-11-23: the repo is in `C:\Projects`, no longer OneDrive, so the old fixed copy at `%USERPROFILE%\graphify\...` is retired; it had gone four months stale.)

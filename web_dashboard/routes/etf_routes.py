@@ -197,13 +197,28 @@ def get_as_of_date(db_client, target_date: date, etf_ticker: Optional[str] = Non
         logger.error(f"Error fetching As Of date: {e}")
         return None
 
-def check_etf_ownership(db_client, etf_ticker: str) -> Optional[Dict[str, Any]]:
+def _funds_to_show(fund_filter: Optional[str], allowed_funds: Optional[List[str]]) -> Optional[List[str]]:
+    """Funds whose positions may be shown; None means no restriction."""
+    selected = None
+    if fund_filter and fund_filter.lower() not in ("all", "all funds"):
+        selected = [f.strip() for f in fund_filter.split(',')]
+    if allowed_funds is None:
+        return selected
+    return [f for f in (selected or allowed_funds) if f in allowed_funds]
+
+
+def check_etf_ownership(
+    db_client, etf_ticker: str, allowed_funds: Optional[List[str]] = None
+) -> Optional[Dict[str, Any]]:
     """Check if user owns shares of the ETF itself"""
-    if db_client is None or not etf_ticker:
+    if db_client is None or not etf_ticker or allowed_funds == []:
         return None
     try:
         # Use latest_positions view
-        result = db_client.supabase.table("latest_positions").select("shares, fund").eq("ticker", etf_ticker).gt("shares", 0).execute()
+        query = db_client.supabase.table("latest_positions").select("shares, fund").eq("ticker", etf_ticker).gt("shares", 0)
+        if allowed_funds is not None:
+            query = query.in_("fund", allowed_funds)
+        result = query.execute()
         
         if result.data:
             total_shares = sum(row['shares'] for row in result.data)
@@ -251,7 +266,8 @@ def get_all_holdings(
     db_client,
     target_date: date,
     etf_ticker: str,
-    fund_filter: Optional[str] = None
+    fund_filter: Optional[str] = None,
+    allowed_funds: Optional[List[str]] = None
 ) -> tuple[pd.DataFrame, Optional[date]]:
     """Get ALL current holdings for a specific ETF using As Of date logic.
     
@@ -287,13 +303,9 @@ def get_all_holdings(
         if db_client:
             user_pos_query = db_client.supabase.table("latest_positions").select("ticker, shares, fund").gt("shares", 0)
             
-            if fund_filter and fund_filter != "All Funds":
-                # Handle multi-select
-                if ',' in fund_filter:
-                    fund_list = fund_filter.split(',')
-                    user_pos_query = user_pos_query.in_("fund", fund_list)
-                else:
-                    user_pos_query = user_pos_query.eq("fund", fund_filter)
+            funds_to_show = _funds_to_show(fund_filter, allowed_funds)
+            if funds_to_show is not None:
+                user_pos_query = user_pos_query.in_("fund", funds_to_show)
                 
             user_pos_res = user_pos_query.execute()
             
@@ -319,7 +331,8 @@ def get_holdings_changes(
     db_client,
     target_date: date,
     etf_ticker: Optional[str] = None,
-    fund_filter: Optional[str] = None
+    fund_filter: Optional[str] = None,
+    allowed_funds: Optional[List[str]] = None
 ) -> tuple[pd.DataFrame, Optional[date]]:
     """Calculate holdings changes using As Of date logic.
     
@@ -671,13 +684,9 @@ def get_holdings_changes(
                     .eq("date", max_date) \
                     .gt("shares", 0)
 
-                if fund_filter and fund_filter != "All Funds":
-                    # Handle multi-select
-                    if ',' in fund_filter:
-                        fund_list = fund_filter.split(',')
-                        user_pos_query = user_pos_query.in_("fund", fund_list)
-                    else:
-                        user_pos_query = user_pos_query.eq("fund", fund_filter)
+                funds_to_show = _funds_to_show(fund_filter, allowed_funds)
+                if funds_to_show is not None:
+                    user_pos_query = user_pos_query.in_("fund", funds_to_show)
 
                 user_pos_res = user_pos_query.execute()
 
@@ -945,12 +954,16 @@ def etf_holdings():
     if selected_etf and selected_etf != "All ETFs":
         # Single ETF selected - show holdings view
         view_mode = "holdings"
-        changes_df, as_of_date = get_all_holdings(db_client, selected_date, selected_etf, selected_fund)
-        etf_ownership = check_etf_ownership(db_client, selected_etf)
+        changes_df, as_of_date = get_all_holdings(
+            db_client, selected_date, selected_etf, selected_fund, allowed_funds=available_funds_list
+        )
+        etf_ownership = check_etf_ownership(db_client, selected_etf, allowed_funds=available_funds_list)
     else:
         # "All ETFs" or no selection - show changes view (default behavior)
         view_mode = "changes"
-        changes_df, as_of_date = get_holdings_changes(db_client, selected_date, None, selected_fund)
+        changes_df, as_of_date = get_holdings_changes(
+            db_client, selected_date, None, selected_fund, allowed_funds=available_funds_list
+        )
         
         # Log for debugging
         if changes_df.empty:
@@ -1002,7 +1015,9 @@ def etf_holdings():
         for candidate_date in fallback_dates[:fallback_window]:
             if candidate_date == selected_date:
                 continue
-            fallback_df, fallback_as_of = get_holdings_changes(db_client, candidate_date, None, selected_fund)
+            fallback_df, fallback_as_of = get_holdings_changes(
+                db_client, candidate_date, None, selected_fund, allowed_funds=available_funds_list
+            )
             fallback_df = apply_changes_filters(fallback_df)
             if not fallback_df.empty:
                 changes_df = fallback_df

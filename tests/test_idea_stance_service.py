@@ -186,5 +186,17 @@ def test_stance_flips_exclude_event_sources() -> None:
 
     sql, params = pg.execute_query.call_args[0]
     assert "source <> ALL(%s)" in sql
-    assert params == (2, list(EVENT_STANCE_SOURCES), 20)
+    assert params == (2, list(EVENT_STANCE_SOURCES), None, None, 20)
     assert SOURCE in EVENT_STANCE_SOURCES
+
+
+def test_stance_flips_can_be_limited_to_funds() -> None:
+    from web_dashboard.today_briefing_service import fetch_stance_flips
+
+    pg = MagicMock()
+    pg.execute_query.return_value = []
+    fetch_stance_flips(pg, fund_keys=["", "FUND_A"])
+
+    sql, params = pg.execute_query.call_args[0]
+    assert "COALESCE(cur.fund_key, '') = ANY(%s::text[])" in sql
+    assert params[2:4] == (["", "FUND_A"], ["", "FUND_A"])

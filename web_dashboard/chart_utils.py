@@ -686,7 +686,10 @@ def _fetch_benchmark_data(
                 
                 if 'Date' in available_cols and 'Close' in available_cols:
                     cache_rows = data[available_cols].to_dict('records')
-                    client.cache_benchmark_data(ticker, cache_rows)
+                    # Market data is shared, so the server writes it, not the user's login
+                    from supabase_client import SupabaseClient
+
+                    SupabaseClient(use_service_role=True).cache_benchmark_data(ticker, cache_rows)
                 else:
                     print(f"⚠️ Missing required columns for caching {ticker}")
         except Exception as cache_store_error:

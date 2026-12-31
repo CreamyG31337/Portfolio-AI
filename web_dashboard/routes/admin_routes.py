@@ -888,8 +888,8 @@ def api_admin_update_user_name():
         if not user_id and not user_email:
             return jsonify({"error": "User ID or email is required"}), 400
 
-        from app import get_supabase_client
-        client = get_supabase_client()
+        # Use service_role to bypass RLS for admin operations
+        client = SupabaseClient(use_service_role=True)
         if not client:
             return jsonify({"error": "Failed to connect to database"}), 500
 

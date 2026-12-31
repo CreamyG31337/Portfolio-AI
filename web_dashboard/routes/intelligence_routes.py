@@ -8,7 +8,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify, render_template, request
 
-from auth import require_auth
+from auth import is_admin, require_auth
 from flask_auth_utils import get_effective_user_email_flask
 from flask_data_utils import get_available_funds_flask, get_supabase_client_flask
 from postgres_client import PostgresClient
@@ -82,7 +82,12 @@ def today_briefing_api():
         supabase = get_supabase_client_flask()
         if not supabase:
             return jsonify({"error": "Database client unavailable"}), 500
-        payload = build_today_briefing(supabase, fund=fund, fund_limit=max(1, min(limit, 25)))
+        payload = build_today_briefing(
+            supabase,
+            fund=fund,
+            fund_limit=max(1, min(limit, 25)),
+            fund_keys=None if is_admin() else ["", *(get_available_funds_flask() or [])],
+        )
         return jsonify(payload)
     except Exception as exc:
         logger.error("today/briefing failed: %s", exc, exc_info=True)

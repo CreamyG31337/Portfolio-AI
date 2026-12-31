@@ -518,6 +518,14 @@ def get_market_brief():
         return jsonify({"error": str(e)}), 500
 
 
+def _visible_fund_keys() -> Optional[List[str]]:
+    """Fund keys the current user may see; None means all (admins)."""
+    from auth import is_admin
+    from flask_data_utils import get_available_funds_flask
+
+    return None if is_admin() else ["", *(get_available_funds_flask() or [])]
+
+
 @dashboard_bp.route('/api/dashboard/stance-flips', methods=['GET'])
 @require_auth
 def get_stance_flips():
@@ -533,7 +541,7 @@ def get_stance_flips():
         limit = max(1, min(limit, 200))
 
         pg = PostgresClient()
-        rows = fetch_stance_flips(pg, days=days, limit=limit)
+        rows = fetch_stance_flips(pg, days=days, limit=limit, fund_keys=_visible_fund_keys())
 
         data = []
         for row in rows:
@@ -1405,6 +1413,7 @@ def get_pnl_chart():
         return jsonify({"error": str(e), "processing_time": processing_time}), 500
 
 @dashboard_bp.route('/api/dashboard/holdings', methods=['GET'])
+@require_auth
 def get_holdings_data():
     """Get content for holdings table"""
     fund = request.args.get('fund')
@@ -1574,6 +1583,7 @@ def get_holdings_data():
         return jsonify({"error": str(e), "processing_time": processing_time}), 500
 
 @dashboard_bp.route('/api/dashboard/activity', methods=['GET'])
+@require_auth
 def get_recent_activity():
     """Get recent transactions, optionally filtered by time range (1M, 3M, ALL)."""
     fund = request.args.get('fund')
@@ -1897,6 +1907,7 @@ def get_currency_chart():
         return jsonify({"error": str(e)}), 500
 
 @dashboard_bp.route('/api/dashboard/exchange-rate', methods=['GET'])
+@require_auth
 def get_exchange_rate_data():
     """Get current exchange rate and 90-day historical data.
     
