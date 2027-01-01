@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).parent))
 
 from dashboard_constants import CACHE_VERSION
-from dashboard_data_clients import get_user_scoped_supabase_client
 from flask_cache_utils import cache_data
 
 try:
@@ -27,15 +26,13 @@ logger = logging.getLogger(__name__)
 
 
 def get_admin_supabase_client():
-    """Service-role Supabase client for admin scripts without a user session."""
+    """Service-role Supabase client for admin-only pages and scripts.
+
+    The cached lists below are shared by every admin, so they must not depend on who asked first.
+    """
     from supabase_client import SupabaseClient
 
     return SupabaseClient(use_service_role=True)
-
-
-def _admin_supabase_client():
-    """User-scoped client for admin UI reads; service role when no Flask request."""
-    return get_user_scoped_supabase_client() or get_admin_supabase_client()
 
 
 @contextmanager
@@ -54,7 +51,7 @@ def perf_timer(operation_name: str, log_to_console: bool = True):
 def get_cached_funds() -> List[Dict[str, Any]]:
     """Get all funds from database with caching."""
     with perf_timer("get_cached_funds"):
-        client = _admin_supabase_client()
+        client = get_admin_supabase_client()
         if not client:
             return []
         try:
@@ -77,7 +74,7 @@ def get_cached_fund_names() -> List[str]:
 def get_cached_users() -> List[Dict[str, Any]]:
     """Get all users with their fund assignments."""
     with perf_timer("get_cached_users"):
-        client = _admin_supabase_client()
+        client = get_admin_supabase_client()
         if not client:
             return []
         try:
@@ -93,7 +90,7 @@ def get_cached_users() -> List[Dict[str, Any]]:
 def get_cached_contributors() -> List[Dict[str, Any]]:
     """Get all contributors from database."""
     with perf_timer("get_cached_contributors"):
-        client = _admin_supabase_client()
+        client = get_admin_supabase_client()
         if not client:
             return []
         try:
@@ -119,7 +116,7 @@ def get_fund_statistics_batched(
     if not fund_names:
         return {}
 
-    client = _admin_supabase_client()
+    client = get_admin_supabase_client()
     if not client:
         return {fund: {"positions": 0, "trades": 0} for fund in fund_names}
 
@@ -194,7 +191,7 @@ def get_postgres_status_cached(
 @cache_data(ttl=300)
 def get_system_status_cached(_cache_version: str = CACHE_VERSION) -> Dict[str, Any]:
     """System status: Supabase, exchange rates, Postgres."""
-    client = _admin_supabase_client()
+    client = get_admin_supabase_client()
     status: Dict[str, Any] = {
         "supabase_connected": False,
         "exchange_rates": None,

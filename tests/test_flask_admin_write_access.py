@@ -152,3 +152,13 @@ def test_role_routes(admin, url, body, role):
     assert post.call_args.args[0].endswith("/rpc/set_user_role")
     assert post.call_args.kwargs["json"] == {"user_email": "u@example.com", "new_role": role}
     assert post.call_args.kwargs["headers"]["apikey"] == "service-key"
+
+
+def test_shared_admin_lists_do_not_depend_on_who_asks(app):
+    import admin_utils
+
+    with app.app_context(), patch("supabase_client.SupabaseClient") as sb, \
+         patch("supabase_pagination.fetch_all_rows", return_value=[{"name": "X", "fund": "X"}]):
+        admin_utils.get_cached_funds.__wrapped__()
+        admin_utils.get_fund_statistics_batched.__wrapped__(["X"])
+    assert [c.kwargs for c in sb.call_args_list] == [{"use_service_role": True}] * 2
