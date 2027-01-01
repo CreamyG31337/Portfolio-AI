@@ -8,9 +8,16 @@ from typing import Any, Dict, Optional
 from itsdangerous import BadSignature, URLSafeSerializer
 
 
+def _secret() -> str:
+    """These links open without a login, so never sign them with a guessable key."""
+    secret = os.getenv("FLASK_SECRET_KEY")
+    if not secret:
+        raise RuntimeError("FLASK_SECRET_KEY must be set to create or open digest links")
+    return secret
+
+
 def _serializer() -> URLSafeSerializer:
-    secret = os.getenv("FLASK_SECRET_KEY") or "dev-only-not-for-production"
-    return URLSafeSerializer(secret, salt="outbound-digest-v1")
+    return URLSafeSerializer(_secret(), salt="outbound-digest-v1")
 
 
 def sign_digest_view_token(user_id: str, issue_id: str) -> str:
@@ -34,16 +41,14 @@ def sign_preview_token(user_id: str, admin_user_id: str) -> str:
     """Short-lived admin preview (validated with max_age in loads)."""
     from itsdangerous import URLSafeTimedSerializer
 
-    secret = os.getenv("FLASK_SECRET_KEY") or "dev-only-not-for-production"
-    ts = URLSafeTimedSerializer(secret, salt="outbound-digest-preview-v1")
+    ts = URLSafeTimedSerializer(_secret(), salt="outbound-digest-preview-v1")
     return ts.dumps({"u": user_id, "a": admin_user_id, "p": 1})
 
 
 def verify_preview_token(token: str, max_age_seconds: int = 3600) -> Optional[Dict[str, Any]]:
     from itsdangerous import URLSafeTimedSerializer
 
-    secret = os.getenv("FLASK_SECRET_KEY") or "dev-only-not-for-production"
-    ts = URLSafeTimedSerializer(secret, salt="outbound-digest-preview-v1")
+    ts = URLSafeTimedSerializer(_secret(), salt="outbound-digest-preview-v1")
     try:
         data = ts.loads(token, max_age=max_age_seconds)
         uid = data.get("u")

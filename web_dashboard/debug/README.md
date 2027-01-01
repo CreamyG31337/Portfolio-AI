@@ -5,7 +5,7 @@ Command-line utilities for Postgres and dashboard diagnostics. **Not exposed via
 ## Security
 
 - Run only on the server or dev machine with appropriate credentials
-- Admin web features (`/dev/sql`, Admin Logs) require Flask admin auth separately
+- Admin web features (such as Admin Logs) require Flask admin auth separately
 
 ## Postgres Utilities
 

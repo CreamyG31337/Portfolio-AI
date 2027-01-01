@@ -754,7 +754,7 @@ AVAILABLE_JOBS: Dict[str, Dict[str, Any]] = {
         'name': 'Outbound portfolio digest',
         'description': 'Send portfolio digest via Mailgun to subscribed users (due by cadence). Requires MAILGUN_API_KEY and send domain (env or system_settings mailgun_send_domain).',
         'default_interval_minutes': 1440,
-        'enabled_by_default': False,
+        'enabled_by_default': True,
         'icon': '📧',
         'cron_triggers': [
             {'hour': 12, 'minute': 0, 'timezone': 'America/New_York'}

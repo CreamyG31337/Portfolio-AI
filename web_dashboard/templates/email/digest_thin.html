@@ -2,18 +2,18 @@
   <tr>
     <td style="padding:24px;background:linear-gradient(135deg,#2563eb,#1d4ed8);">
       <h1 style="margin:0;font-size:20px;color:#fff;">Portfolio digest</h1>
-      <p style="margin:8px 0 0;font-size:13px;color:#bfdbfe;">As of {{ as_of }}{% if week_label %} — {{ week_label }}{% endif %}</p>
+      <p style="margin:8px 0 0;font-size:13px;color:#bfdbfe;">As of {{ as_of }}</p>
     </td>
   </tr>
   <tr>
     <td style="padding:20px 24px;">
       <p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#cbd5e1;">
-        Your latest portfolio snapshot is ready. Figures are not included in this email for privacy — open the digest or log in for live data.
+        Your latest portfolio snapshot is ready. Anyone with the link below can open it for 7 days, so please don't forward this email.
       </p>
       {% if kpi_value_url or kpi_week_url %}
-      <p style="margin:0 0 12px;font-size:12px;color:#94a3b8;">Quick view (images expire with this issue)</p>
-      <p style="margin:0 0 8px;">{% if kpi_value_url %}<img src="{{ kpi_value_url }}" alt="" width="320" height="80" style="display:block;max-width:100%;border-radius:8px;" />{% endif %}</p>
-      <p style="margin:0 0 16px;">{% if kpi_week_url %}<img src="{{ kpi_week_url }}" alt="" width="320" height="80" style="display:block;max-width:100%;border-radius:8px;" />{% endif %}</p>
+      <p style="margin:0 0 12px;font-size:12px;color:#94a3b8;">At a glance</p>
+      <p style="margin:0 0 8px;">{% if kpi_value_url %}<img src="{{ kpi_value_url }}" alt="Total portfolio value" width="320" height="80" style="display:block;max-width:100%;border-radius:8px;" />{% endif %}</p>
+      <p style="margin:0 0 16px;">{% if kpi_week_url %}<img src="{{ kpi_week_url }}" alt="Change over the last 5 trading days" width="320" height="80" style="display:block;max-width:100%;border-radius:8px;" />{% endif %}</p>
       {% endif %}
       {% if digest_url %}
       <p style="margin:0 0 12px;">
@@ -31,7 +31,7 @@
       <p style="margin:0;font-size:15px;font-weight:bold;color:#f1f5f9;">{{ market_brief.headline }}</p>
       {% endif %}
       <hr style="border:none;border-top:1px solid #334155;margin:20px 0;">
-      <p style="margin:0;font-size:11px;color:#64748b;">{% if manage_url %}<a href="{{ manage_url }}" style="color:#60a5fa;">Manage email digest</a> — {% endif %}Snapshot links expire with this issue.</p>
+      <p style="margin:0;font-size:11px;color:#64748b;">{% if manage_url %}<a href="{{ manage_url }}" style="color:#60a5fa;">Manage email digest</a> — {% endif %}Links stop working 7 days after sending.</p>
     </td>
   </tr>
 </table>

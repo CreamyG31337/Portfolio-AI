@@ -13,6 +13,8 @@ CREATE TABLE outbound_newsletter_sends (
     PRIMARY KEY (id),
     CONSTRAINT outbound_newsletter_sends_issue_id_fkey
         FOREIGN KEY (issue_id) REFERENCES outbound_newsletter_issues (id) ON DELETE CASCADE,
+    CONSTRAINT outbound_newsletter_sends_user_id_fkey
+        FOREIGN KEY (user_id) REFERENCES user_profiles (user_id) ON DELETE CASCADE,
     CONSTRAINT outbound_newsletter_sends_status_check CHECK (
         status = ANY (ARRAY['queued'::text, 'sent'::text, 'failed'::text])
     )

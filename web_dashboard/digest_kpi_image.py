@@ -20,17 +20,14 @@ def render_kpi_png(kind: str, summary: Dict[str, Any]) -> bytes:
     w, h = 320, 80
     img = Image.new("RGB", (w, h), color=(30, 41, 59))
     draw = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.load_default()
-    except Exception:
-        font = ImageFont.load_default()
+    font = ImageFont.load_default(size=17)
 
     cur = str(summary.get("display_currency") or "CAD")
     if kind == "value":
         text = f"Total: {summary.get('total_value', 0):,.2f} {cur}"
     else:
         text = (
-            f"5d: {summary.get('five_day_change', 0):+.2f} {cur} "
+            f"5 days: {summary.get('five_day_change', 0):+,.2f} {cur} "
             f"({summary.get('five_day_change_pct', 0):+.2f}%)"
         )
     draw.text((12, 28), text, fill=(226, 232, 240), font=font)
@@ -57,7 +54,7 @@ def placeholder_expired_png() -> bytes:
         w, h = 320, 80
         img = Image.new("RGB", (w, h), color=(51, 65, 85))
         draw = ImageDraw.Draw(img)
-        font = ImageFont.load_default()
+        font = ImageFont.load_default(size=17)
         draw.text((12, 28), "Summary expired — log in", fill=(148, 163, 184), font=font)
         buf = io.BytesIO()
         img.save(buf, format="PNG")

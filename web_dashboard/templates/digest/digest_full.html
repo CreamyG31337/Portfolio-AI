@@ -27,29 +27,29 @@
   <div class="wrap">
     <header>
       <h1>Portfolio digest</h1>
-      <p class="sub">{{ as_of }} — {{ week_label }}</p>
+      <p class="sub">{{ as_of }}{% if fund_names %} · {{ fund_names|join(", ") }}{% endif %}</p>
     </header>
-    <div class="bg-dashboard-surface rounded-lg border border-border">
+    <div class="card">
       <div class="grid">
         <div class="kpi">
           <label>Total value</label>
-          <span>{{ "%.2f"|format(summary.total_value) }} {{ summary.display_currency }}</span>
+          <span>{{ "{:,.2f}".format(summary.total_value) }} {{ summary.display_currency }}</span>
         </div>
         <div class="kpi">
           <label>Cash</label>
-          <span>{{ "%.2f"|format(summary.cash_balance) }} {{ summary.display_currency }}</span>
+          <span>{{ "{:,.2f}".format(summary.cash_balance) }} {{ summary.display_currency }}</span>
         </div>
         <div class="kpi">
-          <label>Day Δ</label>
-          <span class="{{ 'pos' if summary.day_change >= 0 else 'neg' }}">{{ "%+.2f"|format(summary.day_change) }} ({{ "%+.2f"|format(summary.day_change_pct) }}%)</span>
+          <label>Day change</label>
+          <span class="{{ 'pos' if summary.day_change >= 0 else 'neg' }}">{{ "{:+,.2f}".format(summary.day_change) }} ({{ "%+.2f"|format(summary.day_change_pct) }}%)</span>
         </div>
         <div class="kpi">
-          <label>~5d Δ (holdings)</label>
-          <span class="{{ 'pos' if summary.five_day_change >= 0 else 'neg' }}">{{ "%+.2f"|format(summary.five_day_change) }} ({{ "%+.2f"|format(summary.five_day_change_pct) }}%)</span>
+          <label>5-day change</label>
+          <span class="{{ 'pos' if summary.five_day_change >= 0 else 'neg' }}">{{ "{:+,.2f}".format(summary.five_day_change) }} ({{ "%+.2f"|format(summary.five_day_change_pct) }}%)</span>
         </div>
         <div class="kpi">
           <label>Unrealized P&amp;L</label>
-          <span class="{{ 'pos' if summary.unrealized_pnl >= 0 else 'neg' }}">{{ "%+.2f"|format(summary.unrealized_pnl) }} ({{ "%+.2f"|format(summary.unrealized_pnl_pct) }}%)</span>
+          <span class="{{ 'pos' if summary.unrealized_pnl >= 0 else 'neg' }}">{{ "{:+,.2f}".format(summary.unrealized_pnl) }} ({{ "%+.2f"|format(summary.unrealized_pnl_pct) }}%)</span>
         </div>
         <div class="kpi">
           <label>Holdings</label>
@@ -66,7 +66,7 @@
       {% endif %}
 
       {% if gainers or losers %}
-      <h2 style="font-size:1rem;margin:24px 0 8px;">Movers (5d %)</h2>
+      <h2 style="font-size:1rem;margin:24px 0 8px;">Biggest movers, last 5 trading days</h2>
       <div style="display:flex;flex-wrap:wrap;gap:24px;">
         <div style="flex:1;min-width:260px;">
           <strong>Gainers</strong>
@@ -94,15 +94,15 @@
       {% endif %}
 
       {% if action_queue %}
-      <h2 style="font-size:1rem;margin:24px 0 8px;">Action queue</h2>
+      <h2 style="font-size:1rem;margin:24px 0 8px;">Worth a look</h2>
       <ul class="actions" style="padding-left:18px;">
         {% for a in action_queue %}
-        <li><strong>{{ a.get('ticker','') }}</strong> — {{ a.get('action','') }} ({{ a.get('overall_signal','') }})</li>
+        <li><strong>{{ a.get('ticker','') }}</strong> — {{ a.get('action','') }} ({{ a.get('note','') }})</li>
         {% endfor %}
       </ul>
       {% endif %}
 
-      <p style="margin-top:24px;font-size:0.8rem;color:#64748b;">Log in to the dashboard for live positions and charts. This page expires with the newsletter issue.</p>
+      <p style="margin-top:24px;font-size:0.8rem;color:#64748b;">Log in to the dashboard for live positions and charts. This link stops working 7 days after the email was sent.</p>
       {% if dashboard_url %}
       <p><a href="{{ dashboard_url }}">Open dashboard</a></p>
       {% endif %}

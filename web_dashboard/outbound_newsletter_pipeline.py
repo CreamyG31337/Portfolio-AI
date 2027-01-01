@@ -95,60 +95,63 @@ def send_digest_for_user(
     *,
     to_email: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build thin email + Mailgun send; insert outbound_newsletter_sends."""
+    """Email one user's digest and record the result.
+
+    ``to_email`` sends a test copy elsewhere and leaves the user's own schedule alone.
+    """
     email = to_email or get_user_email_service(user_id)
     if not email:
         raise ValueError(f"No email for user {user_id}")
 
     base = _public_base_url()
+    if not base:
+        raise ValueError("PUBLIC_BASE_URL is not set, so the email's links would not work")
     token = sign_digest_view_token(user_id, issue_id)
-    digest_url = f"{base}/digest/view?token={token}" if base else f"/digest/view?token={token}"
-    dashboard_url = f"{base}/dashboard" if base else "/dashboard"
+    digest_url = f"{base}/digest/view?token={token}"
 
     payload = build_digest_payload(user_id, issue_id=issue_id)
-    kpi_value_url = f"{base}/digest/kpi.png?token={token}&kind=value" if base else None
-    kpi_week_url = f"{base}/digest/kpi.png?token={token}&kind=week" if base else None
-    manage_url = f"{base}/settings" if base else None
     thin_html = _render_digest_thin_email(
         as_of=payload["as_of"],
         week_label=payload["week_label"],
-        digest_url=digest_url if base else None,
-        dashboard_url=dashboard_url,
-        manage_url=manage_url,
+        digest_url=digest_url,
+        dashboard_url=f"{base}/dashboard",
+        manage_url=f"{base}/settings",
         market_brief=payload.get("market_brief"),
-        kpi_value_url=kpi_value_url,
-        kpi_week_url=kpi_week_url,
+        kpi_value_url=f"{base}/digest/kpi.png?token={token}&kind=value",
+        kpi_week_url=f"{base}/digest/kpi.png?token={token}&kind=week",
     )
 
     subject = os.getenv("OUTBOUND_DIGEST_SUBJECT", "Your portfolio digest")
-    mg = send_mailgun_message(
-        email,
-        subject,
-        thin_html,
-        tags=["portfolio_digest"],
-    )
-    msg_id = mg.get("id") if isinstance(mg, dict) else None
-
-    client = SupabaseClient(use_service_role=True)
-    send_row = {
-        "issue_id": issue_id,
-        "user_id": user_id,
-        "email": email,
-        "mailgun_message_id": msg_id,
-        "status": "sent",
-    }
-    client.supabase.table("outbound_newsletter_sends").insert(send_row).execute()
-
-    # last_sent_at on subscription (optional)
     try:
-        ntid = resolve_newsletter_type_id(client)
+        mg = send_mailgun_message(email, subject, thin_html, tags=["portfolio_digest"])
+    except Exception as e:
+        _record_send(issue_id, user_id, email, status="failed", error=str(e)[:500])
+        raise
+
+    # The email is out: a bookkeeping error must not make this look like a failed send.
+    if not to_email:
+        _mark_subscription_sent(user_id)
+    _record_send(issue_id, user_id, email, status="sent", mailgun_message_id=mg.get("id"))
+    return {"email": email, "mailgun": mg}
+
+
+def _record_send(issue_id: str, user_id: str, email: str, **fields: Any) -> None:
+    try:
+        SupabaseClient(use_service_role=True).supabase.table("outbound_newsletter_sends").insert(
+            {"issue_id": issue_id, "user_id": user_id, "email": email, **fields}
+        ).execute()
+    except Exception as e:
+        logger.error("Could not record digest send for user %s: %s", user_id, e)
+
+
+def _mark_subscription_sent(user_id: str) -> None:
+    try:
+        client = SupabaseClient(use_service_role=True)
         client.supabase.table("user_newsletter_subscriptions").update(
             {"last_sent_at": datetime.now(timezone.utc).isoformat()}
-        ).eq("user_id", user_id).eq("newsletter_type_id", ntid).execute()
+        ).eq("user_id", user_id).eq("newsletter_type_id", resolve_newsletter_type_id(client)).execute()
     except Exception as e:
-        logger.debug("subscription last_sent_at update skipped: %s", e)
-
-    return {"email": email, "mailgun": mg}
+        logger.error("Could not update the digest schedule for user %s: %s", user_id, e)
 
 
 def validate_issue_not_expired(issue_id: str) -> Optional[Dict[str, Any]]:
@@ -164,7 +167,7 @@ def validate_issue_not_expired(issue_id: str) -> Optional[Dict[str, Any]]:
 
 
 def list_due_subscriptions(cadence: str, newsletter_type_id: str) -> List[str]:
-    """Return user_ids due for send (simple interval from last_sent_at)."""
+    """Return user_ids due for send (interval from last_sent_at)."""
     client = SupabaseClient(use_service_role=True)
     r = (
         client.supabase.table("user_newsletter_subscriptions")
@@ -184,6 +187,9 @@ def list_due_subscriptions(cadence: str, newsletter_type_id: str) -> List[str]:
         "monthly": timedelta(days=30),
     }.get(cadence, timedelta(days=7))
 
+    # The job runs once a day and sends at slightly different moments, so allow half a day
+    # of slack: otherwise an email sent a few seconds later than usual skips the next run.
+    delta -= timedelta(hours=12)
     now = datetime.now(timezone.utc)
     due: List[str] = []
     for row in r.data:
@@ -195,15 +201,13 @@ def list_due_subscriptions(cadence: str, newsletter_type_id: str) -> List[str]:
 
 def run_scheduled_digest_wave(cadence: str = "weekly") -> Dict[str, Any]:
     """Phase 3 entry: one issue per cadence wave for portfolio_digest."""
-    if not get_mailgun_outbound_params():
-        logger.info("Skipping outbound digest wave: Mailgun send not configured")
-        return {"issue": None, "sent": 0, "message": "mailgun not configured"}
-
     client = SupabaseClient(use_service_role=True)
     ntid = resolve_newsletter_type_id(client)
     user_ids = list_due_subscriptions(cadence, ntid)
     if not user_ids:
         return {"issue": None, "sent": 0, "message": "no due subscribers"}
+    if not get_mailgun_outbound_params():
+        raise RuntimeError(f"{len(user_ids)} digest(s) due but Mailgun is not configured")
 
     issue = create_issue("scheduler", newsletter_type_id=ntid, ttl_days=7, metadata={"cadence": cadence})
     issue_id = str(issue["id"])

@@ -172,7 +172,6 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i policies/job_executions_Allow service role to write job executions.sql
 \i policies/outbound_newsletter_issues_Service role full access.sql
 \i policies/outbound_newsletter_sends_Service role full access.sql
-\i policies/outbound_newsletter_types_Authenticated can read active types.sql
 \i policies/outbound_newsletter_types_Service role full access.sql
 \i policies/performance_metrics_Admins can view all performance metrics.sql
 \i policies/performance_metrics_Service role full access to performance_metrics.sql
@@ -198,7 +197,6 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i policies/trade_log_Users can view trades for their funds.sql
 \i policies/user_funds_Users can view their own fund assignments.sql
 \i policies/user_newsletter_subscriptions_Service role full access.sql
-\i policies/user_newsletter_subscriptions_Users manage own.sql
 \i policies/user_profiles_Service role full access to user_profiles.sql
 \i policies/user_profiles_Users can update their own profile.sql
 \i policies/user_profiles_Users can view own profile.sql

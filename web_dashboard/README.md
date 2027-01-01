@@ -278,7 +278,6 @@ python migrate.py
 - **Automatic Redirects** - Unauthenticated users sent to login
 
 ### 🔒 Admin-Only Features
-- **SQL Interface** (`/dev/sql`) - Direct database query access
 - **Data Export APIs** (`/api/export/*`) - LLM data access
 - **User Management** - Assign funds to users
 

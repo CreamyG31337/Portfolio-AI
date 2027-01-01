@@ -38,7 +38,7 @@ def get_user_fund_names_service(client: SupabaseClient, user_id: str) -> List[st
 def get_display_currency_service(client: SupabaseClient, user_id: str) -> str:
     try:
         res = client.supabase.rpc(
-            "get_user_preference", {"pref_key": "display_currency", "user_uuid": user_id}
+            "get_user_preference", {"pref_key": "currency", "user_uuid": user_id}
         ).execute()
         val = res.data
         if isinstance(val, str) and val:
@@ -76,7 +76,7 @@ def fetch_cash_balances_for_funds(client: SupabaseClient, fund_names: List[str])
     )
     for row in all_rows:
         currency = row.get("currency", "CAD")
-        amount = float(row.get("balance", 0) or 0)
+        amount = float(row.get("amount") or 0)
         balances[currency] = balances.get(currency, 0.0) + amount
     return balances
 
@@ -84,11 +84,12 @@ def fetch_cash_balances_for_funds(client: SupabaseClient, fund_names: List[str])
 def _top_movers_from_positions(positions_df: pd.DataFrame, limit: int = 5) -> Tuple[List[Dict], List[Dict]]:
     if positions_df.empty or "five_day_pnl_pct" not in positions_df.columns:
         return [], []
-    df = positions_df[pd.notna(positions_df["five_day_pnl_pct"])].copy()
+    # One row per ticker, even when several funds hold it
+    df = positions_df[pd.notna(positions_df["five_day_pnl_pct"])].drop_duplicates("ticker")
     if df.empty:
         return [], []
-    gainers = df.nlargest(limit, "five_day_pnl_pct")
-    losers = df.nsmallest(limit, "five_day_pnl_pct")
+    gainers = df[df["five_day_pnl_pct"] > 0].nlargest(limit, "five_day_pnl_pct")
+    losers = df[df["five_day_pnl_pct"] < 0].nsmallest(limit, "five_day_pnl_pct")
     def row_to_dict(row: Any) -> Dict[str, Any]:
         return {
             "ticker": str(row.get("ticker", "")),
@@ -99,6 +100,20 @@ def _top_movers_from_positions(positions_df: pd.DataFrame, limit: int = 5) -> Tu
         [row_to_dict(r) for r in gainers.to_dict("records")],
         [row_to_dict(r) for r in losers.to_dict("records")],
     )
+
+
+def _actions_for_funds(
+    client: SupabaseClient, fund_names: List[str], positions_df: pd.DataFrame, limit: int = 5
+) -> List[Dict[str, Any]]:
+    """Top actions from these funds' watchlists only: the service key can see every fund."""
+    best: Dict[str, Dict[str, Any]] = {}
+    for fund in fund_names:
+        held = positions_df[positions_df["fund"] == fund] if not positions_df.empty else positions_df
+        for item in build_action_queue_items(client, fund, limit, positions_df=held):
+            seen = best.get(item["ticker"])
+            if seen is None or item["priority_score"] > seen["priority_score"]:
+                best[item["ticker"]] = item
+    return sorted(best.values(), key=lambda a: a["priority_score"], reverse=True)[:limit]
 
 
 def fetch_market_brief_dict() -> Optional[Dict[str, Any]]:
@@ -151,7 +166,7 @@ def build_digest_payload(
 
     actions: List[Dict[str, Any]] = []
     try:
-        actions = build_action_queue_items(client, None, 5, positions_df=positions_df)
+        actions = _actions_for_funds(client, fund_names, positions_df)
     except Exception as e:
         logger.warning("build_digest_payload action queue: %s", e)
 
@@ -167,8 +182,8 @@ def build_digest_payload(
         "gainers": gainers,
         "losers": losers,
         "market_brief": market_brief,
-        "action_queue": actions[:8],
-        "week_label": "Approx. 5 trading days (holdings five_day_* columns)",
+        "action_queue": actions,
+        "week_label": "last 5 trading days",
         "public_base_url": _public_base_url(),
     }
 

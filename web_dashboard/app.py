@@ -2724,95 +2724,6 @@ def dev_home():
     nav_context = get_navigation_context(current_page='dev_home')
     return render_template('dev_home.html', **nav_context)
 
-@app.route('/dev/sql')
-@require_auth
-def sql_interface():
-    """SQL query interface for debugging"""
-    if not is_admin():
-        return jsonify({"error": "Admin privileges required"}), 403
-
-    nav_context = get_navigation_context(current_page='sql_interface')
-    return render_template('sql_interface.html', **nav_context)
-
-@app.route('/api/dev/query', methods=['POST'])
-@require_auth
-def execute_sql():
-    """
-    Execute SQL query with admin privileges.
-
-    SECURITY NOTES:
-    - This endpoint is protected by @require_auth and is_admin() checks
-    - Admins have full SQL access (SELECT, INSERT, UPDATE, DELETE, etc.)
-    - All queries are logged with user info for audit trail
-    - Use with caution - this provides direct database access
-
-    BEST PRACTICES:
-    - Test queries on non-production data first
-    - Use transactions for multi-step operations
-    - Backup data before running destructive queries
-    - Review query logs regularly for suspicious activity
-    """
-    if not is_admin():
-        return jsonify({"error": "Admin privileges required"}), 403
-
-    try:
-        from flask_auth_utils import get_user_email_flask
-
-        query = request.json.get('query', '').strip()
-        if not query:
-            return jsonify({"error": "No query provided"}), 400
-
-        # Get user info for audit logging
-        user_email = get_user_email_flask() or "unknown_admin"
-
-        # Improved safety validation (whole-word matching to avoid false positives like 'update_date')
-        # Note: This is a warning system, not a blocker - admins need full SQL access
-        dangerous_keywords = ['DROP', 'DELETE', 'UPDATE', 'INSERT', 'ALTER', 'CREATE', 'TRUNCATE']
-        pattern = r'\b(' + '|'.join(dangerous_keywords) + r')\b'
-
-        is_modification_query = bool(re.search(pattern, query, re.IGNORECASE))
-
-        # Comprehensive audit logging
-        if is_modification_query:
-            logger.warning(
-                f"ADMIN SQL MODIFICATION - User: {user_email} | "
-                f"Query: {query[:200]}{'...' if len(query) > 200 else ''} | "
-                f"IP: {request.remote_addr}"
-            )
-        else:
-            logger.info(
-                f"ADMIN SQL QUERY - User: {user_email} | "
-                f"Query: {query[:100]}{'...' if len(query) > 100 else ''}"
-            )
-
-        # Execute query
-        client = get_supabase_client()
-        if not client:
-            return jsonify({"error": "Database connection failed"}), 500
-
-        # Use raw SQL execution
-        result = client.supabase.rpc('execute_sql', {'query': query}).execute()
-
-        # Log successful execution
-        row_count = len(result.data) if result.data else 0
-        logger.info(f"ADMIN SQL SUCCESS - User: {user_email} | Rows affected/returned: {row_count}")
-
-        return jsonify({
-            "success": True,
-            "data": result.data,
-            "count": row_count,
-            "warning": "Modification query executed" if is_modification_query else None
-        })
-
-    except Exception as e:
-        logger.error(
-            f"ADMIN SQL ERROR - User: {user_email if 'user_email' in locals() else 'unknown'} | "
-            f"Query: {query[:100] if 'query' in locals() else 'N/A'} | "
-            f"Error: {e}",
-            exc_info=True
-        )
-        return jsonify({"error": f"Query execution failed: {str(e)}"}), 500
-
 # =====================================================
 # DATA EXPORT APIs FOR LLM ACCESS
 # =====================================================
@@ -3320,13 +3231,9 @@ def get_preferences():
 def get_newsletter_subscription():
     """Portfolio digest opt-in: reads user_newsletter_subscriptions (not preferences JSON)."""
     try:
-        from flask_data_utils import get_supabase_client_flask
-        from flask_auth_utils import get_user_id_flask
-
-        uid = get_user_id_flask()
-        client = get_supabase_client_flask()
-        if not client:
-            return jsonify({"success": False, "error": "Database client unavailable"}), 503
+        # Server-only tables: always filter by the verified user.
+        uid = request.user_id
+        client = SupabaseClient(use_service_role=True)
 
         nt = (
             client.supabase.table("outbound_newsletter_types")
@@ -3363,13 +3270,9 @@ def update_newsletter_subscription():
     try:
         from datetime import datetime, timezone
 
-        from flask_data_utils import get_supabase_client_flask
-        from flask_auth_utils import get_user_id_flask
-
-        uid = get_user_id_flask()
-        client = get_supabase_client_flask()
-        if not client:
-            return jsonify({"success": False, "error": "Database client unavailable"}), 503
+        # Server-only tables: always filter by the verified user.
+        uid = request.user_id
+        client = SupabaseClient(use_service_role=True)
 
         payload = request.get_json(silent=True) or {}
         is_active = bool(payload.get("is_active", True))

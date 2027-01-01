@@ -197,9 +197,8 @@
                     </a>
                 </li>
                 <li>
-                    <a href="{{ url_for('dev_home') }}" {% if current_page in ['dev_home', 'sql_interface' ]
-                        %}aria-current="page" {% endif %}
-                        class="flex items-center px-3 py-2 text-sm font-medium rounded-lg border-l-4 hover:bg-dashboard-surface-alt {% if current_page in ['dev_home', 'sql_interface'] %}border-accent text-accent bg-dashboard-surface-alt{% else %}border-transparent text-text-secondary{% endif %}">
+                    <a href="{{ url_for('dev_home') }}" {% if current_page=='dev_home' %}aria-current="page" {% endif %}
+                        class="flex items-center px-3 py-2 text-sm font-medium rounded-lg border-l-4 hover:bg-dashboard-surface-alt {% if current_page == 'dev_home' %}border-accent text-accent bg-dashboard-surface-alt{% else %}border-transparent text-text-secondary{% endif %}">
                         <span class="mr-3 text-lg flex-shrink-0">🛠️</span>
                         <span class="sidebar-text flex-1 whitespace-nowrap overflow-hidden opacity-100 group-data-[sidebar-collapsed=true]:opacity-0 group-data-[sidebar-collapsed=true]:w-0 group-data-[sidebar-collapsed=true]:overflow-hidden transition-all duration-300">Developer Tools</span>
                     </a>
