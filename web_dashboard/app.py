@@ -3243,7 +3243,9 @@ def get_newsletter_subscription():
             .limit(1)
             .execute()
         )
-        if not nt.data:
+        from outbound_newsletter_pipeline import digest_available_to
+
+        if not nt.data or not digest_available_to(uid):
             return jsonify({"success": True, "newsletter_type": None, "subscription": None})
 
         type_row = nt.data[0]
@@ -3288,8 +3290,10 @@ def update_newsletter_subscription():
             .limit(1)
             .execute()
         )
-        if not nt.data:
-            return jsonify({"success": False, "error": "Newsletter type not available"}), 400
+        from outbound_newsletter_pipeline import digest_available_to
+
+        if not nt.data or not digest_available_to(uid):
+            return jsonify({"success": False, "error": "The email digest is not available right now"}), 400
         tid = nt.data[0]["id"]
 
         existing = (

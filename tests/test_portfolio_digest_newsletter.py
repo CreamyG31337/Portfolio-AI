@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from outbound_newsletter_pipeline import digest_open_to_all as REAL_OPEN_CHECK
+
 USER = "11111111-2222-3333-4444-555555555555"
 
 
@@ -104,6 +106,7 @@ def sending(monkeypatch):
          patch("outbound_newsletter_pipeline._render_digest_thin_email", return_value="<p>x</p>") as render, \
          patch("outbound_newsletter_pipeline.get_user_email_service", return_value="user@example.com"), \
          patch("outbound_newsletter_pipeline.send_mailgun_message", return_value={"id": "m1"}) as mail, \
+         patch("outbound_newsletter_pipeline.digest_open_to_all", return_value=True), \
          patch("outbound_newsletter_pipeline._record_send") as record, \
          patch("outbound_newsletter_pipeline._mark_subscription_sent") as mark:
         yield mail, record, mark, render
@@ -160,6 +163,55 @@ def test_links_need_a_real_secret(monkeypatch):
         sign_preview_token(USER, "admin")
 
 
+# --- admins only until opened
+
+ADMINS = [{"user_id": "admin-id", "email": "Admin@example.com"}]
+
+
+@pytest.mark.parametrize("setting,to_email,allowed", [
+    (None, None, False),
+    ("true", None, False),  # only a real true opens it
+    (False, "someone@example.com", False),
+    (None, "admin@example.com", True),
+    (True, None, True),
+])
+def test_only_admins_are_emailed_until_opened(sending, setting, to_email, allowed):
+    from outbound_newsletter_pipeline import send_digest_for_user
+
+    mail, *_ = sending
+    with patch("settings.get_system_setting", side_effect=lambda _k, default=None: default if setting is None else setting), \
+         patch("outbound_newsletter_pipeline.digest_open_to_all", REAL_OPEN_CHECK), \
+         patch("outbound_newsletter_pipeline._admin_profiles", return_value=ADMINS):
+        if allowed:
+            send_digest_for_user("issue", USER, to_email=to_email)
+        else:
+            with pytest.raises(ValueError, match="not open to other users"):
+                send_digest_for_user("issue", USER, to_email=to_email)
+    assert mail.called is allowed
+
+
+def test_scheduled_run_skips_other_subscribers_until_opened():
+    import outbound_newsletter_pipeline as p
+
+    with patch.object(p, "SupabaseClient"), patch.object(p, "resolve_newsletter_type_id", return_value="t"), \
+         patch.object(p, "digest_open_to_all", return_value=False), patch.object(p, "_admin_profiles", return_value=ADMINS), \
+         patch.object(p, "list_due_subscriptions", return_value=[USER, "admin-id"]), \
+         patch.object(p, "get_mailgun_outbound_params", return_value={"x": 1}), \
+         patch.object(p, "create_issue", return_value={"id": "i"}), patch.object(p, "update_issue_status"), \
+         patch.object(p, "send_digest_for_user") as send:
+        p.run_scheduled_digest_wave("weekly")
+    send.assert_called_once_with("i", "admin-id")
+
+
+def test_other_users_cannot_subscribe_until_opened(signed_in):
+    db, query = _client([{"id": "type"}])
+    with patch("web_dashboard.app.SupabaseClient", return_value=db), \
+         patch("outbound_newsletter_pipeline.digest_available_to", return_value=False):
+        assert signed_in.get("/api/settings/newsletter-subscription").get_json()["newsletter_type"] is None
+        assert signed_in.post("/api/settings/newsletter-subscription", json={}).status_code == 400
+    query.insert.assert_not_called()
+
+
 # --- job
 
 @pytest.mark.parametrize("results,ok,text", [
@@ -201,7 +253,8 @@ def test_user_saves_only_their_own_subscription(signed_in, existing):
     db, query = _client([{"id": "row"}])
     if not existing:
         query.execute.side_effect = [MagicMock(data=[{"id": "type"}]), MagicMock(data=[]), MagicMock(data=[{}])]
-    with patch("web_dashboard.app.SupabaseClient", return_value=db) as sb:
+    with patch("web_dashboard.app.SupabaseClient", return_value=db) as sb, \
+         patch("outbound_newsletter_pipeline.digest_available_to", return_value=True):
         r = signed_in.post("/api/settings/newsletter-subscription",
                            json={"is_active": True, "cadence": "daily", "user_id": "someone-else"})
     assert r.status_code == 200

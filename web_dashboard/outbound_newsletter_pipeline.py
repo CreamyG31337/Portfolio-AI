@@ -89,6 +89,34 @@ def get_user_email_service(user_id: str) -> Optional[str]:
     return None
 
 
+# Until this system setting is true, digests go to full admins only.
+OPEN_TO_ALL_SETTING = "portfolio_digest_open_to_all"
+
+
+def digest_open_to_all() -> bool:
+    from settings import get_system_setting
+
+    return get_system_setting(OPEN_TO_ALL_SETTING, default=False) is True
+
+
+def _admin_profiles() -> List[Dict[str, Any]]:
+    client = SupabaseClient(use_service_role=True)
+    return client.supabase.table("user_profiles").select("user_id,email").eq("role", "admin").limit(100).execute().data or []
+
+
+def digest_available_to(user_id: str) -> bool:
+    """Whether this user may subscribe and be emailed."""
+    return digest_open_to_all() or str(user_id) in {str(p["user_id"]) for p in _admin_profiles()}
+
+
+def _check_recipient_allowed(email: str) -> None:
+    """Last check before any digest leaves, whoever triggered it."""
+    if digest_open_to_all():
+        return
+    if email.strip().lower() not in {str(p.get("email") or "").strip().lower() for p in _admin_profiles()}:
+        raise ValueError("The digest is not open to other users yet, so only admins can be emailed")
+
+
 def send_digest_for_user(
     issue_id: str,
     user_id: str,
@@ -102,6 +130,7 @@ def send_digest_for_user(
     email = to_email or get_user_email_service(user_id)
     if not email:
         raise ValueError(f"No email for user {user_id}")
+    _check_recipient_allowed(email)
 
     base = _public_base_url()
     if not base:
@@ -203,7 +232,7 @@ def run_scheduled_digest_wave(cadence: str = "weekly") -> Dict[str, Any]:
     """Phase 3 entry: one issue per cadence wave for portfolio_digest."""
     client = SupabaseClient(use_service_role=True)
     ntid = resolve_newsletter_type_id(client)
-    user_ids = list_due_subscriptions(cadence, ntid)
+    user_ids = [uid for uid in list_due_subscriptions(cadence, ntid) if digest_available_to(uid)]
     if not user_ids:
         return {"issue": None, "sent": 0, "message": "no due subscribers"}
     if not get_mailgun_outbound_params():
