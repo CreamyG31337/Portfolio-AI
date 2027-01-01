@@ -162,6 +162,7 @@ Shared memory across agents/sessions (not a code graph — use Graphify for that
 
 - New tables, views and functions start private (`tighten_remaining_access.sql`). Grant `authenticated` only what a page needs, and add RLS policies in the same migration.
 - `@require_auth` also refuses any fund the user is not assigned (`fund`, `funds` or `fund_name` in the URL, form or JSON). Service-key queries that cover all funds must filter by `get_available_funds_flask()` themselves.
+- `@require_admin` lets read-only admins view only. A non-GET route that changes nothing goes in `READ_ONLY_ADMIN_ROUTES` (`auth.py`).
 - `tests/test_flask_access_rules.py` fails if a route has no login check and is not listed there as public.
 
 ## Graphify (code graph MCP)
@@ -175,7 +176,7 @@ Shared memory across agents/sessions (not a code graph — use Graphify for that
 
 ## Test Accounts
 
-Credentials in `web_dashboard/test_credentials.json` (gitignored). Regenerate: `cd web_dashboard; python setup_test_accounts.py`
+None exist by default. Create them when needed with `cd web_dashboard; python setup_test_accounts.py` (credentials go to `web_dashboard/test_credentials.json`, gitignored) and delete them afterwards.
 
 ## Cursor Cloud specific instructions
 

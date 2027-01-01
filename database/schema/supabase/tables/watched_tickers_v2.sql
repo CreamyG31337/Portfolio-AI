@@ -13,7 +13,7 @@ CREATE TABLE watched_tickers_v2 (
 );
 
 -- Foreign Keys
-ALTER TABLE watched_tickers_v2 ADD CONSTRAINT fk_watched_tickers_v2_fund FOREIGN KEY (fund) REFERENCES funds(name);
+ALTER TABLE watched_tickers_v2 ADD CONSTRAINT fk_watched_tickers_v2_fund FOREIGN KEY (fund) REFERENCES funds(name) ON UPDATE CASCADE;
 ALTER TABLE watched_tickers_v2 ADD CONSTRAINT fk_watched_tickers_v2_ticker FOREIGN KEY (ticker) REFERENCES securities(ticker);
 
 -- Indexes

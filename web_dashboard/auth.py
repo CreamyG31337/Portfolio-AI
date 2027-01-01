@@ -569,8 +569,22 @@ def _user_has_admin_access() -> tuple[bool, str | None]:
     return is_user_admin, admin_check_error
 
 
+# POST routes that change nothing, so read-only admins may use them
+READ_ONLY_ADMIN_ROUTES = {
+    "/api/admin/ai/cookies/test",
+    "/api/admin/ai/glm-api-key/test",
+    "/api/admin/outbound-newsletter/preview",
+    "/api/admin/sources/youtube/bulk-preview",
+    "/api/admin/sources/youtube/test",
+    "/api/admin/trades/preview-email",
+}
+
+
 def require_admin(f):
-    """Decorator: same session refresh as require_auth, then admin role check."""
+    """Decorator: same session refresh as require_auth, then admin role check.
+
+    Read-only admins may view, but any request that can change data needs a full admin.
+    """
 
     @wraps(f)
     @require_auth
@@ -587,6 +601,11 @@ def require_admin(f):
             if request.path.startswith("/api/"):
                 return jsonify({"error": "Admin privileges required", "details": admin_check_error}), 403
             return redirect("/auth")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and str(request.url_rule) not in READ_ONLY_ADMIN_ROUTES:
+            from flask_auth_utils import can_modify_data_flask
+
+            if not can_modify_data_flask():
+                return jsonify({"error": "Read-only admin cannot make changes"}), 403
         return f(*args, **kwargs)
 
     return decorated_function

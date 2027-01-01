@@ -706,118 +706,15 @@ def api_admin_impersonate_status():
     return jsonify(get_impersonation_banner_context())
 
 
-@admin_bp.route('/api/admin/users/grant-admin', methods=['POST'])
-@require_admin
-def api_admin_grant_admin():
-    """Grant admin role to a user"""
-    try:
-        from flask_auth_utils import can_modify_data_flask
-        if not can_modify_data_flask():
-            return jsonify({"error": "Read-only admin cannot modify user roles"}), 403
-        
-        data = request.get_json()
-        user_email = data.get('user_email')
-        
-        if not user_email:
-            return jsonify({"error": "User email required"}), 400
-        
-        # Use service role key for admin operations
-        service_key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        if not service_key:
-            logger.error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY")
-            return jsonify({"error": "Server configuration error"}), 500
-
-        import requests
-        response = requests.post(
-            f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/grant_admin_role",
-            headers={
-                "apikey": service_key,
-                "Authorization": f"Bearer {service_key}",
-                "Content-Type": "application/json"
-            },
-            json={"user_email": user_email}
-        )
-        
-        if response.status_code == 200:
-            result_data = response.json()
-            if isinstance(result_data, list) and len(result_data) > 0:
-                result_data = result_data[0]
-            
-            if result_data and result_data.get('success'):
-                # Clear cache
-                _get_cached_users_flask.clear_all_cache()
-                return jsonify(result_data), 200
-            else:
-                return jsonify(result_data or {"error": "Failed to grant admin role"}), 400
-        else:
-            error_msg = response.json().get('message', 'Failed to grant admin role') if response.text else 'Failed to grant admin role'
-            return jsonify({"error": error_msg}), 400
-    except Exception as e:
-        logger.error(f"Error granting admin role: {e}", exc_info=True)
-        return jsonify({"error": "Failed to grant admin role"}), 500
-
-@admin_bp.route('/api/admin/users/revoke-admin', methods=['POST'])
-@require_admin
-def api_admin_revoke_admin():
-    """Revoke admin role from a user"""
-    try:
-        from flask_auth_utils import can_modify_data_flask
-        if not can_modify_data_flask():
-            return jsonify({"error": "Read-only admin cannot modify user roles"}), 403
-        
-        data = request.get_json()
-        user_email = data.get('user_email')
-        
-        if not user_email:
-            return jsonify({"error": "User email required"}), 400
-        
-        # Use service role key for admin operations
-        service_key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        if not service_key:
-            logger.error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY")
-            return jsonify({"error": "Server configuration error"}), 500
-
-        import requests
-        response = requests.post(
-            f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/revoke_admin_role",
-            headers={
-                "apikey": service_key,
-                "Authorization": f"Bearer {service_key}",
-                "Content-Type": "application/json"
-            },
-            json={"user_email": user_email}
-        )
-        
-        if response.status_code == 200:
-            result_data = response.json()
-            if isinstance(result_data, list) and len(result_data) > 0:
-                result_data = result_data[0]
-            
-            if result_data and result_data.get('success'):
-                # Clear cache
-                _get_cached_users_flask.clear_all_cache()
-                return jsonify(result_data), 200
-            else:
-                return jsonify(result_data or {"error": "Failed to revoke admin role"}), 400
-        else:
-            error_msg = response.json().get('message', 'Failed to revoke admin role') if response.text else 'Failed to revoke admin role'
-            return jsonify({"error": error_msg}), 400
-    except Exception as e:
-        logger.error(f"Error revoking admin role: {e}", exc_info=True)
-        return jsonify({"error": "Failed to revoke admin role"}), 500
-
-@admin_bp.route('/api/admin/users/set-role', methods=['POST'])
-@require_admin
-def api_admin_set_role():
-    """Set user role (user, readonly_admin, or admin)"""
+def _change_user_role(new_role: Optional[str]):
+    """Give the user named in the request body a new role."""
     try:
         from flask_auth_utils import can_modify_data_flask
         if not can_modify_data_flask():
             return jsonify({"error": "Read-only admin cannot modify user roles"}), 403
 
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         user_email = data.get('user_email')
-        new_role = data.get('new_role')
 
         if not user_email:
             return jsonify({"error": "User email required"}), 400
@@ -866,6 +763,28 @@ def api_admin_set_role():
     except Exception as e:
         logger.error(f"Error setting user role: {e}", exc_info=True)
         return jsonify({"error": "Failed to set role"}), 500
+
+
+@admin_bp.route('/api/admin/users/grant-admin', methods=['POST'])
+@require_admin
+def api_admin_grant_admin():
+    """Grant admin role to a user"""
+    return _change_user_role('admin')
+
+
+@admin_bp.route('/api/admin/users/revoke-admin', methods=['POST'])
+@require_admin
+def api_admin_revoke_admin():
+    """Revoke admin role from a user"""
+    return _change_user_role('user')
+
+
+@admin_bp.route('/api/admin/users/set-role', methods=['POST'])
+@require_admin
+def api_admin_set_role():
+    """Set user role (user, readonly_admin, or admin)"""
+    return _change_user_role((request.get_json(silent=True) or {}).get('new_role'))
+
 
 @admin_bp.route('/api/admin/users/update-name', methods=['POST'])
 @require_admin

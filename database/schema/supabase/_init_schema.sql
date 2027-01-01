@@ -73,6 +73,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i functions/congress_trades_preserve_quality.sql
 \i functions/create_user_profile.sql
 \i functions/delete_user_safe.sql
+\i functions/delete_fund.sql
 \i functions/complete_ai_task.sql
 \i functions/enqueue_ai_task.sql
 \i functions/fail_ai_task.sql
@@ -88,6 +89,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i functions/get_user_funds.sql
 \i functions/get_user_preference.sql
 \i functions/get_user_preferences.sql
+\i functions/set_user_role.sql
 \i functions/grant_admin_role.sql
 \i functions/grant_contributor_access.sql
 \i functions/heartbeat_ai_task.sql
@@ -97,15 +99,16 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i functions/list_users_with_funds.sql
 \i functions/normalize_email.sql
 \i functions/remove_fund_from_user.sql
+\i functions/rename_fund.sql
 \i functions/revoke_admin_role.sql
 \i functions/revoke_contributor_access.sql
 \i functions/release_ai_task.sql
 \i functions/set_portfolio_position_date_only.sql
 \i functions/set_user_preference.sql
-\i functions/set_user_role.sql
 \i functions/update_updated_at_column.sql
 \i functions/user_has_contributor_access.sql
 \i functions/user_has_fund_access.sql
+\i functions/wipe_fund.sql
 
 -- VIEWS
 \i views/congress_trades_enriched.sql
@@ -159,8 +162,6 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i policies/exchange_rates_Allow service role full access to exchange_rates.sql
 \i policies/fund_contributions_Admins can manage all contributions.sql
 \i policies/fund_contributions_Allow service role operations.sql
-\i policies/fund_contributions_Users can insert contributions for accessible contributors.sql
-\i policies/fund_contributions_Users can update contributions for accessible contributors.sql
 \i policies/fund_contributions_Users can view contributions for accessible contributors.sql
 \i policies/fund_contributions_Users can view contributions for their funds.sql
 \i policies/fund_thesis_Allow all operations on fund_thesis.sql
@@ -195,14 +196,10 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 \i policies/trade_log_Admins can view all trades.sql
 \i policies/trade_log_Service role full access to trade_log.sql
 \i policies/trade_log_Users can view trades for their funds.sql
-\i policies/user_funds_Users can delete their own fund assignments.sql
-\i policies/user_funds_Users can insert their own fund assignments.sql
-\i policies/user_funds_Users can update their own fund assignments.sql
 \i policies/user_funds_Users can view their own fund assignments.sql
 \i policies/user_newsletter_subscriptions_Service role full access.sql
 \i policies/user_newsletter_subscriptions_Users manage own.sql
 \i policies/user_profiles_Service role full access to user_profiles.sql
-\i policies/user_profiles_Users can insert their own profile.sql
 \i policies/user_profiles_Users can update their own profile.sql
 \i policies/user_profiles_Users can view own profile.sql
 \i policies/watched_tickers_Allow authenticated users to read watched_tickers.sql

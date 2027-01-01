@@ -130,8 +130,6 @@ ALLOWLIST: dict[str, str] = {
     "web_dashboard/routes/fund_routes.py:get_fund_cash_balances": 'Bounded read on cash_balances/funds (filters: eq(fund), eq(name))',
     "web_dashboard/routes/fund_routes.py:put_fund_cash_balances": 'Small config table `funds` (~dozens of rows; filters: eq(name))',
     "web_dashboard/routes/fund_routes.py:refresh_ticker_metadata": 'PK lookup on `securities` by single ticker (<=1 row)',
-    "web_dashboard/routes/fund_routes.py:rename_fund": 'Small config table `funds` (~dozens of rows; filters: eq(name))',
-    "web_dashboard/routes/fund_routes.py:wipe_fund_data": 'Small config table `funds` (~dozens of rows; filters: eq(name))',
     "web_dashboard/routes/research_routes.py:reanalyze_article_flask": 'Bounded read on funds/latest_positions (filters: eq(is_production), in_(fund))',
     "web_dashboard/routes/signals_routes.py:api_analyze_ticker": 'PK lookup on `securities` by single ticker (<=1 row)',
     "web_dashboard/routes/signals_routes.py:get_cached_watchlist_signals": 'PK lookup on `securities` by single ticker (<=1 row)',

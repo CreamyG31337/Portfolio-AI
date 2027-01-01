@@ -352,7 +352,7 @@ def api_analyze_ticker(ticker: str):
                                 if explanation:
                                     signals['explanation'] = explanation
                                     # Update the cached record with the new explanation
-                                    supabase_client.supabase.table("signal_analysis").update({
+                                    SupabaseClient(use_service_role=True).supabase.table("signal_analysis").update({
                                         'explanation': explanation
                                     }).eq("ticker", ticker).eq("analysis_date", analysis_date).execute()
                                     logger.debug(f"Generated AI explanation for cached signals of {ticker}")
@@ -434,7 +434,7 @@ def api_analyze_ticker(ticker: str):
         # Store the analysis in database
         if supabase_client:
             try:
-                supabase_client.supabase.table("signal_analysis").upsert({
+                SupabaseClient(use_service_role=True).supabase.table("signal_analysis").upsert({
                     'ticker': ticker,
                     'analysis_date': analysis_date.isoformat(),
                     'structure_signal': signals.get('structure', {}),
@@ -456,7 +456,7 @@ def api_analyze_ticker(ticker: str):
             try:
                 from web_dashboard.ticker_state import summarize_ticker_state
                 summary = summarize_ticker_state(ticker_state)
-                supabase_client.supabase.table("ticker_state_snapshots").upsert({
+                SupabaseClient(use_service_role=True).supabase.table("ticker_state_snapshots").upsert({
                     'ticker': ticker,
                     'snapshot_date': analysis_date.isoformat(),
                     'state': ticker_state,

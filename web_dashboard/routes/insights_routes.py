@@ -7,8 +7,8 @@ from typing import Any
 
 from flask import Blueprint, jsonify, render_template, request
 
-from auth import is_admin, require_auth
-from flask_auth_utils import get_effective_user_email_flask
+from auth import require_auth
+from flask_auth_utils import can_modify_data_flask, get_effective_user_email_flask
 from postgres_client import PostgresClient
 from user_insights_service import (
     ThesisNotFoundError,
@@ -199,7 +199,7 @@ def patch_insight_api(thesis_id: str):
             thesis_id=thesis_id,
             title=title,
             actor=_actor(),
-            is_admin=is_admin(),
+            is_admin=can_modify_data_flask(),
         )
         return jsonify({"data": detail})
     except ThesisNotFoundError:
@@ -216,7 +216,7 @@ def patch_insight_api(thesis_id: str):
 def delete_insight_api(thesis_id: str):
     try:
         pg = PostgresClient()
-        hard_delete_thesis(pg, thesis_id=thesis_id, actor=_actor(), is_admin=is_admin())
+        hard_delete_thesis(pg, thesis_id=thesis_id, actor=_actor(), is_admin=can_modify_data_flask())
         return jsonify({"ok": True})
     except ThesisNotFoundError:
         return jsonify({"error": "not found"}), 404
@@ -262,7 +262,7 @@ def archive_insight_api(thesis_id: str):
     try:
         pg = PostgresClient()
         detail = archive_thesis(
-            pg, thesis_id=thesis_id, actor=_actor(), is_admin=is_admin()
+            pg, thesis_id=thesis_id, actor=_actor(), is_admin=can_modify_data_flask()
         )
         return jsonify({"data": detail})
     except ThesisNotFoundError:
@@ -280,7 +280,7 @@ def restore_insight_api(thesis_id: str):
     try:
         pg = PostgresClient()
         detail = restore_thesis(
-            pg, thesis_id=thesis_id, actor=_actor(), is_admin=is_admin()
+            pg, thesis_id=thesis_id, actor=_actor(), is_admin=can_modify_data_flask()
         )
         return jsonify({"data": detail})
     except ThesisNotFoundError:
@@ -331,7 +331,7 @@ def delete_evidence_api(thesis_id: str, evidence_id: str):
             thesis_id=thesis_id,
             evidence_id=evidence_id,
             actor=_actor(),
-            is_admin=is_admin(),
+            is_admin=can_modify_data_flask(),
         )
         return jsonify({"data": detail})
     except LookupError:

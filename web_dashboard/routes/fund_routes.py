@@ -1,6 +1,5 @@
 from flask import Blueprint, jsonify, request, current_app
 from auth import require_admin, is_admin
-from flask_data_utils import get_supabase_client_flask
 from supabase_client import SupabaseClient
 import logging
 import os
@@ -17,6 +16,13 @@ logger = logging.getLogger(__name__)
 
 fund_bp = Blueprint('fund_routes', __name__)
 VALID_DIVIDEND_MODES = {"reinvest", "cash"}
+# Where the research database stores fund names
+RESEARCH_FUND_COLUMNS = (
+    ("action_queue_ai_review", "fund_key"),
+    ("grok_x_briefs", "fund"),
+    ("stance_history", "fund_key"),
+    ("ui_ai_rollup_fund", "fund"),
+)
 
 def validate_fund_name(name: str) -> bool:
     """
@@ -37,6 +43,29 @@ def validate_fund_name(name: str) -> bool:
         return False
 
     return True
+
+
+def _refresh_fund_caches() -> None:
+    """Make fund changes show up straight away."""
+    try:
+        from admin_utils import get_cached_fund_names, get_cached_funds, get_fund_statistics_batched
+        from cache_version import bump_cache_version
+
+        for cached in (get_cached_funds, get_cached_fund_names, get_fund_statistics_batched):
+            cached.clear_all_cache()
+        bump_cache_version()
+    except Exception as e:
+        logger.warning(f"Fund saved but cache refresh failed: {e}")
+
+
+def _run_fund_function(name: str, params: dict):
+    """Call an all-or-nothing fund function in the database and turn its result into a response."""
+    result = SupabaseClient(use_service_role=True).supabase.rpc(name, params).execute().data or {}
+    if result.get("success"):
+        _refresh_fund_caches()
+        return jsonify({"message": result["message"]}), 200
+    status = 404 if result.get("not_found") else 400
+    return jsonify({"error": result.get("message", "Fund change failed")}), status
 
 
 def normalize_dividend_mode(value: str | None) -> str:
@@ -189,7 +218,7 @@ def create_fund():
         if not validate_fund_name(name):
              return jsonify({"error": "Invalid fund name. Names cannot contain '/', '\\', or '..'"}), 400
 
-        client = get_supabase_client_flask()
+        client = SupabaseClient(use_service_role=True)
         
         # Check if exists
         existing = client.supabase.table("funds").select("name").eq("name", name).execute()
@@ -209,7 +238,8 @@ def create_fund():
         client.supabase.table("cash_balances").upsert([
             {"fund": name, "currency": "CAD", "amount": 0},
             {"fund": name, "currency": "USD", "amount": 0}
-        ]).execute()
+        ], on_conflict="fund,currency").execute()
+        _refresh_fund_caches()
         
         return jsonify({"message": f"Fund '{name}' created successfully"}), 201
         
@@ -227,7 +257,7 @@ def update_fund(fund_name):
         # But here it's just used for DB update key.
 
         data = request.get_json()
-        client = get_supabase_client_flask()
+        client = SupabaseClient(use_service_role=True)
         
         # Update fields
         updates = {}
@@ -244,7 +274,10 @@ def update_fund(fund_name):
         if not updates:
             return jsonify({"message": "No changes provided"})
             
-        client.supabase.table("funds").update(updates).eq("name", fund_name).execute()
+        result = client.supabase.table("funds").update(updates).eq("name", fund_name).execute()
+        if not result.data:
+            return jsonify({"error": f"Fund '{fund_name}' not found"}), 404
+        _refresh_fund_caches()
         
         return jsonify({"message": f"Fund '{fund_name}' updated successfully"})
         
@@ -267,19 +300,18 @@ def rename_fund():
         if not validate_fund_name(new_name):
              return jsonify({"error": "Invalid new fund name. Names cannot contain '/', '\\', or '..'"}), 400
 
-        client = get_supabase_client_flask()
-        
-        # Check new name availability
-        existing = client.supabase.table("funds").select("name").eq("name", new_name).execute()
-        if existing.data:
-            return jsonify({"error": f"Fund '{new_name}' already exists"}), 400
-            
-        # Update (Cascade should handle relations if DB is configured correctly, otherwise this might fail)
-        # Assuming ON UPDATE CASCADE is set up in Postgres
-        client.supabase.table("funds").update({"name": new_name}).eq("name", old_name).execute()
-        
-        return jsonify({"message": f"Fund renamed from '{old_name}' to '{new_name}'"})
-        
+        # Research history lives in a separate database: commit it only once the rename succeeds.
+        from postgres_client import PostgresClient
+
+        with PostgresClient().get_connection() as conn:
+            with conn.cursor() as cur:
+                for table, column in RESEARCH_FUND_COLUMNS:
+                    cur.execute(f"UPDATE {table} SET {column} = %s WHERE {column} = %s", (new_name, old_name))
+            response, status = _run_fund_function("rename_fund", {"p_old": old_name, "p_new": new_name})
+            if status != 200:
+                conn.rollback()
+        return response, status
+
     except Exception as e:
         logger.error(f"Error renaming fund: {e}")
         return jsonify({"error": str(e)}), 500
@@ -289,22 +321,8 @@ def rename_fund():
 def delete_fund(fund_name):
     """Permanently delete a fund"""
     try:
-        client = get_supabase_client_flask()
-        
-        # Manual cleanup of dependent tables first (safer than relying purely on cascades)
-        tables = ["portfolio_positions", "trade_log", "cash_balances", "fund_contributions", "fund_thesis"]
-        
-        for table in tables:
-            try:
-                client.supabase.table(table).delete().eq("fund", fund_name).execute()
-            except Exception as e:
-                logger.warning(f"Error cleaning up {table} for {fund_name}: {e}")
-                
-        # Delete fund
-        client.supabase.table("funds").delete().eq("name", fund_name).execute()
-        
-        return jsonify({"message": f"Fund '{fund_name}' deleted successfully"})
-        
+        return _run_fund_function("delete_fund", {"p_fund": fund_name})
+
     except Exception as e:
         logger.error(f"Error deleting fund {fund_name}: {e}")
         return jsonify({"error": str(e)}), 500
@@ -314,30 +332,13 @@ def delete_fund(fund_name):
 def wipe_fund_data(fund_name):
     """Wipe positions and trades for a fund"""
     try:
-        data = request.get_json()
-        wipe_trades = data.get('wipe_trades', False)
-        
-        client = get_supabase_client_flask()
-        
-        # Wipe positions
-        client.supabase.table("portfolio_positions").delete().eq("fund", fund_name).execute()
-        
-        # Wipe trades if requested
-        if wipe_trades:
-            # Check production status first
-            fund_info = client.supabase.table("funds").select("is_production").eq("name", fund_name).execute()
-            is_prod = fund_info.data[0].get("is_production", False) if fund_info.data else False
-            
-            if is_prod and not data.get('force_prod', False):
-                return jsonify({"warning": "Cannot wipe trades for production fund without force flag"}), 400
-                
-            client.supabase.table("trade_log").delete().eq("fund", fund_name).execute()
-            
-        # Reset cash
-        client.supabase.table("cash_balances").update({"amount": 0}).eq("fund", fund_name).execute()
-        
-        return jsonify({"message": f"Data wiped for '{fund_name}'"})
-        
+        data = request.get_json(silent=True) or {}
+        return _run_fund_function("wipe_fund", {
+            "p_fund": fund_name,
+            "p_wipe_trades": data.get("wipe_trades") is True,
+            "p_force": data.get("force_prod") is True,
+        })
+
     except Exception as e:
         logger.error(f"Error wiping fund {fund_name}: {e}")
         return jsonify({"error": str(e)}), 500

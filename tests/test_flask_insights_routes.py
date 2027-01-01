@@ -156,7 +156,7 @@ def test_delete_insight_admin_only(client, auth_ok):
 
     client.set_cookie("auth_token", "test.jwt.token")
     with patch("routes.insights_routes.PostgresClient", return_value=MagicMock()), patch(
-        "routes.insights_routes.is_admin",
+        "routes.insights_routes.can_modify_data_flask",
         return_value=False,
     ), patch(
         "routes.insights_routes.hard_delete_thesis",

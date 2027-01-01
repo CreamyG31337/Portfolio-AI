@@ -326,9 +326,11 @@ def test_single_new_metrics_row_does_not_hide_position_history():
     One row spans zero days, so the old sparseness check passed and the chart drew a
     single point.
     """
+    from utils.market_holidays import MarketHolidays
+
     today = date.today()
     history = [today - timedelta(days=n) for n in range(28, 0, -1)]
-    history = [d for d in history if d.weekday() < 5]
+    history = [d for d in history if MarketHolidays().is_trading_day(d, market="any")]
 
     def position(d: date, value: float) -> dict:
         return {
